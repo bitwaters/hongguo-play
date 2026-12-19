@@ -1,4 +1,5 @@
 import { negativeHEVC } from "./probe";
+import { DownshiftMonitor } from "./quality.ts";
 import { ref, shallowRef, computed } from "vue";
 import type { Ref } from "vue";
 import type {
@@ -6,9 +7,8 @@ import type {
   Details,
   Episode,
   Playback,
-  Track,
 } from "../../../packages/contracts/index.ts";
-import { median, side } from "../../../packages/contracts/index.ts";
+import { side } from "../../../packages/contracts/index.ts";
 import { api, ApiError, claim, library, prefs, save, type Owner } from "./data";
 
 export function capabilities(v: HTMLVideoElement, samples: number[]): Ability {
@@ -104,13 +104,11 @@ export function engine(
     chosen = 0;
   let displayed = 0,
     missed = 0,
-    smooth = 0,
-    slow = 0,
+    monitor = new DownshiftMonitor(),
     lock = 0,
     frameCallback = 0,
     priorSide = 0;
   const forbidden = new Set<number>();
-  const history: number[][] = [];
   const activePath = (s: Playback) => "playbacks/" + s.sessionId;
   const url = () => (session.value ? activePath(session.value) : "");
   // Released sessions remain queryable for one minute after their lease ends.
@@ -290,6 +288,8 @@ export function engine(
       if (!wasSoft) v.volume = settings.value.volume;
       lastMove = performance.now();
       priorSide = 0;
+      // Retry a proven track within this episode without changing preferences.
+      selected = chosen;
       presented.value = chosen;
       mode.value = requestedPath.value;
       const current = url();
@@ -383,7 +383,6 @@ export function engine(
     });
     event("waiting", () => {
       stalled = true;
-      smooth = 0;
       if (frame.value) status.value = "正在缓冲";
       if (!v.ended) unWarm();
     });
@@ -391,8 +390,7 @@ export function engine(
       lastMove = performance.now();
       status.value = "正在定位画面";
       unWarm();
-      smooth = slow = 0;
-      history.length = 0;
+      monitor = new DownshiftMonitor();
     });
     event("seeked", () => {
       if (!soft) {
@@ -810,8 +808,8 @@ export function engine(
       chosen = side(p.track);
       if (selected && chosen !== selected)
         status.value = "本集缺少指定画质，已改用自动";
-      displayed = missed = slow = smooth = 0;
-      history.length = 0;
+      displayed = missed = 0;
+      monitor = new DownshiftMonitor();
       const ability = capabilities(v, samples);
       const soft =
         p.track.codec === "hevc" &&
@@ -894,37 +892,18 @@ export function engine(
     const q = v.getVideoPlaybackQuality?.();
     const total = wasSoft ? displayed + missed : q?.totalVideoFrames || 0;
     const lost = wasSoft ? missed : q?.droppedVideoFrames || 0;
-    history.push([total, lost]);
-    if (history.length > 31) history.shift();
-    const loss = (n: number) => {
-      const x = history.at(-n - 1);
-      return x && total > x[0] ? (lost - x[1]) / (total - x[0]) : null;
-    };
-    const speed = median(samples),
-      tracks = p.tracks
-        .filter((t) => !forbidden.has(side(t)))
-        .sort((x, y) => side(x) - side(y));
-    const low = tracks.filter((t) => side(t) < chosen).at(-1),
-      high = tracks.find((t) => side(t) > chosen);
-    slow =
-      speed &&
-      speed < (p.track.bitrate || 0) &&
-      buffer.value - seconds.value < 2
-        ? slow + 1
-        : 0;
-    smooth = stalled ? 0 : smooth + 1;
-    if (performance.now() < lock) return;
-    if (slow >= 3 || (loss(10) ?? 0) > 0.05) {
-      if (low) void quality(side(low), true);
-      else if (stalled || slow >= 3) status.value = "正在缓冲，暂无更低画质";
-      else status.value = "设备性能不足，暂无更低画质";
-    } else if (
-      high?.bitrate &&
-      smooth >= 30 &&
-      (loss(30) ?? 1) < 0.01 &&
-      speed > high.bitrate * 1.5
-    )
-      void quality(side(high), true);
+    const change = monitor.sample(
+      p,
+      forbidden,
+      samples,
+      buffer.value - seconds.value,
+      total,
+      lost,
+    );
+    if (!change || performance.now() < lock) return;
+    if (change.quality) void quality(change.quality, true);
+    else if (stalled || change.slow) status.value = "正在缓冲，暂无更低画质";
+    else status.value = "设备性能不足，暂无更低画质";
   }
   async function start(
     data: Details,
@@ -985,7 +964,15 @@ export function engine(
     await connect();
   }
   async function quality(value: number, auto = false) {
-    if (!auto) void prefs({ quality: value });
+    if (!auto) {
+      if (value !== settings.value.quality) unWarm();
+      void prefs({ quality: value });
+      if (frame.value && (!value || value === chosen)) {
+        lock = 0;
+        monitor = new DownshiftMonitor();
+        return;
+      }
+    }
     write();
     transaction();
     seekTarget = lastValid;
