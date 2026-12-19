@@ -292,11 +292,13 @@ export class Sessions {
     }
   }
   failed(job: Job) {
-    // A temporary transfer or storage failure does not make the descriptor
-    // stale. Invalidate once per job, including a failed prewarm.
+    // Drop a dead endpoint pair before the next budgeted playback attempt.
+    // A single connection failure or a partial read keeps the descriptor.
     if (
       job.failure instanceof Fault &&
-      ["MEDIA_EXPIRED", "MEDIA_CHANGED"].includes(job.failure.code)
+      ["MEDIA_EXPIRED", "MEDIA_CHANGED", "MEDIA_ENDPOINTS_FAILED"].includes(
+        job.failure.code,
+      )
     )
       this.source.invalidate?.(job.ep, job.media);
     for (const s of this.active.values())

@@ -1,6 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseTracks } from "../apps/api/catalog/kid.ts";
+import type { Source } from "../apps/api/catalog/index.ts";
+import type { Job, Store } from "../apps/api/media/store.ts";
+import { Sessions } from "../apps/api/media/sessions.ts";
+import { Fault } from "../apps/api/common.ts";
 import { download } from "../apps/api/media/transport.ts";
 
 const primary = "https://primary.fqnovelvod.com/episode?slot=1";
@@ -84,11 +88,43 @@ test("no extra attempts when both connections fail or budget is spent", async ()
     const { calls, options } = mock(connectionError(), connectionError());
     options.budget.used = used;
     await assert.rejects(download(primary, signal, options), {
-      code: "MEDIA_CONNECT",
+      code: used === 2 ? "MEDIA_CONNECT" : "MEDIA_ENDPOINTS_FAILED",
     });
     assert.deepEqual(calls, used === 2 ? [primary] : [primary, backup]);
     assert.equal(options.budget.used, Math.min(2, used + 1));
   }
+});
+test("only a failed pair invalidates the memo on connection errors", async () => {
+  const invalidated: string[] = [];
+  const source = {
+    invalidate(id: string) {
+      invalidated.push(id);
+    },
+  } as Source;
+  const sessions = new Sessions(source, {} as Store);
+  for (const code of [
+    "MEDIA_CONNECT",
+    "MEDIA_READ",
+    "MEDIA_DENIED",
+    "MEDIA_WAIT",
+    "MEDIA_TLS",
+    "MEDIA_ENDPOINTS_FAILED",
+  ]) {
+    sessions.failed({ failure: new Fault(502, code, "test"), ep: code } as Job);
+  }
+  assert.deepEqual(invalidated, ["MEDIA_ENDPOINTS_FAILED"]);
+});
+test("failure after a backup redirect is not an unreachable pair", async () => {
+  const edge = "https://edge.fqnovelvod.com/file";
+  const { calls, options } = mock(
+    connectionError(),
+    new Response(null, { status: 302, headers: { location: edge } }),
+    connectionError(),
+  );
+  await assert.rejects(download(primary, signal, options), {
+    code: "MEDIA_CONNECT",
+  });
+  assert.deepEqual(calls, [primary, backup, edge]);
 });
 test("no alternate on denial, throttling, certificate or address errors", async () => {
   for (const failure of [

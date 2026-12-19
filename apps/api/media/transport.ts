@@ -148,7 +148,7 @@ export async function download(
   policy: Policy = {},
 ): Promise<Response> {
   let initial = mediaTarget(url);
-  let firstRequest = true;
+  let firstConnection: "primary" | "backup" | undefined = "primary";
   const stop = new AbortController();
   const signal = AbortSignal.any([parent, stop.signal]);
   const send = policy.request ?? request,
@@ -196,8 +196,10 @@ export async function download(
         offset,
       };
       let r: Response;
-      const maySwitch = firstRequest;
-      firstRequest = false;
+      // Cleared before dispatch so redirects, resumes and HTTP retries never
+      // switch endpoints or invalidate the source after receiving a response.
+      const endpoint = firstConnection;
+      firstConnection = undefined;
       try {
         r = await send(u.href, {
           method: "GET",
@@ -213,12 +215,10 @@ export async function download(
           ms: Math.round(performance.now() - start),
           code: f instanceof Fault ? f.code : "CANCELLED",
         });
-        // Only the first connection can switch. A redirect, HTTP response or
-        // partial transfer binds the rest of this job to its original endpoint.
         const err = e as { cause?: { code?: string }; code?: string } | null;
         const cause = err?.cause?.code ?? err?.code;
         if (
-          maySwitch &&
+          endpoint &&
           policy.backupUrl &&
           !signal.aborted &&
           !deadline.signal.aborted &&
@@ -226,9 +226,13 @@ export async function download(
           f.code === "MEDIA_CONNECT" &&
           (cause === "ECONNRESET" || cause === "ECONNREFUSED")
         ) {
+          if (endpoint === "backup") {
+            throw new Fault(502, "MEDIA_ENDPOINTS_FAILED", "主备媒体连接均失败");
+          }
           const backup = mediaTarget(policy.backupUrl);
           if (backup.href !== initial.href && (await retry("MEDIA_BACKUP"))) {
             initial = backup;
+            firstConnection = "backup";
             return chain(null);
           }
         }
