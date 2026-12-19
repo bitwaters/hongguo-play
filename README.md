@@ -61,6 +61,8 @@ curl -fsSI "http://${PUBLIC_IP}:3100/"
 
 域名 HTTP 请求跳转至 HTTPS。浏览器会话使用 Secure、HttpOnly Cookie，写请求须匹配同一个 HTTPS 来源。反代和 CDN 应保留响应中的 Set-Cookie，避免缓存页面、播放 API 和媒体流。若 Cloudflare 通过 HTTP 回源，只有访客至 Cloudflare 这一段使用 TLS。源站具备有效证书后可选择 Full (strict) 加密回源。
 
+如果 Nginx 全局配置启用了 `proxy_cache`，请在此站点的 `server` 块中引入 [分段播放配置](ops/nginx/hongguoplay-range.conf)。宝塔可将仓库内这份配置安装到该站点已引入的 `extension/域名/` 目录。确认代理的 `location` 内没有重新启用缓存。通过 `nginx -t` 后平滑重载。播放器请求分段时应收到 HTTP 206 和匹配的 Content-Range。若收到 HTTP 200 的整个视频，请检查代理缓存和 CDN 规则。
+
 ## 配置与数据
 
 从 [环境变量模板](.env.example) 创建本机 `.env`。环境中导出的同名变量优先于该文件。以下为此版本模板的取值。
