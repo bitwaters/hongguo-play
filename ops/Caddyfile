@@ -1,0 +1,47 @@
+{
+	admin off
+	auto_https disable_redirects
+	default_sni {$PUBLIC_IP}
+	servers {
+		protocols h1 h2
+		timeouts {
+			read_header 10s
+			read_body 30s
+			idle 2m
+		}
+	}
+}
+
+http://{$PUBLIC_IP}:3100 {
+	redir https://{$PUBLIC_IP}{uri} 308
+}
+
+https://{$PUBLIC_IP} {
+	tls {
+		issuer acme {
+			dir https://acme-v02.api.letsencrypt.org/directory
+			profile shortlived
+			disable_http_challenge
+		}
+	}
+	header {
+		-Server
+		X-Robots-Tag "noindex, nofollow"
+	}
+	request_body {
+		max_size 16KB
+	}
+	@allowed {
+		method HEAD GET POST DELETE
+		path / /assets/* /hevc/* /favicon.svg /api/v1/* /stream/* /search /series/* /watch/* /browse /history /favorites /rank
+	}
+	handle @allowed {
+		reverse_proxy app:3100 {
+			header_up Host {$PUBLIC_IP}
+			header_up X-Real-IP {remote_host}
+		}
+	}
+	handle {
+		respond 404
+	}
+}

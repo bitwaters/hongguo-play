@@ -31,6 +31,26 @@ ssh -N -L 13100:127.0.0.1:3100 user@server
 
 在电脑上打开 [转发后的首页](http://127.0.0.1:13100/)。浏览器按站点来源区分历史记录，变更协议、主机或端口后会进入不同的存储空间。
 
+自动画质按集选档。播放中出现持续低缓冲且带宽不足，或漏帧率偏高时，播放器仍可降档。带宽改善时，下一集的预热和起播会重新选档。也可以随时手动切换。
+
+## 可选公网 IP 入口
+
+此分支的 [公网部署配置](compose.public.yaml) 允许任何人免口令浏览和播放。启用前确认内容授权、流量预算和目标地址。它与受邀网关互斥。基础配置仍只监听回环地址。
+
+在已检出本分支的部署目录使用以下命令。将示例地址替换为直接分配给服务器的公网 IPv4，确认该地址的 TCP 443 和 3100 可用。若使用现有 Compose 项目，沿用同一项目名和数据卷。
+
+~~~bash
+export PUBLIC_IP=192.0.2.10
+export VERSION="1.2.0-rc.15.1-$(git rev-parse --short=7 HEAD)"
+docker compose -f compose.yaml -f compose.public.yaml config --quiet
+docker compose -f compose.yaml -f compose.public.yaml up -d --build --wait
+curl -fsSI "https://${PUBLIC_IP}/"
+~~~
+
+访问 `http://公网IP:3100/` 会跳转到 `https://公网IP/`。Caddy 通过 TCP 443 向 Let's Encrypt 申请并自动续签短期 IP 证书。保留 `certificates` 卷，保持 443 可达，首次签发后另行验证浏览器的证书和播放。健康接口仅用于本机检查。代理覆盖客户端地址头，服务端按来源 IP 分别限制请求频率。同一出口的用户共享频率额度。
+
+公网配置中的 `PUBLIC_PLAY_LIMIT` 默认为 5 个活跃会话，下载仍受 `DOWNLOAD_LIMIT` 限制。按目标机实测调整，并在更新和回退时沿用两份 Compose 配置。仅修改 Caddyfile 时要重建 `public` 容器以重新载入配置。
+
 ## 配置与数据
 
 从 [环境变量模板](.env.example) 创建本机 `.env`。环境中导出的同名变量优先于该文件。以下为此版本模板的取值。
@@ -87,7 +107,7 @@ docker compose -f compose.yaml -f compose.gateway.yaml ps
 
 ## 源码与许可
 
-本仓库提供部署所需源码。开发机可以使用 Node.js 24.22.3 运行 `npm ci`、`npm run check`、`npm run build`。此版本不含内部测试集、样本媒体、运行数据或离线镜像，package.json 中的测试命令需要另行准备测试文件。
+本仓库提供部署所需源码。开发机可以使用 Node.js 24.22.3 运行 `npm ci`、`npm run check`、`npm test`、`npm run build`。此分支附带回归测试，不含原内部测试集、样本媒体、运行数据或离线镜像。
 
 请仅在获授权的环境中使用，遵守内容、服务和访问权限限制。仓库不授予第三方内容的分发权。各模块沿用各自许可，分发组合程序或镜像前需核对适用条款并提供所需的相应源码。
 

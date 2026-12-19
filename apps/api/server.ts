@@ -7,6 +7,7 @@ import {
   createHash,
 } from "node:crypto";
 import { Readable } from "node:stream";
+import { isIPv4 } from "node:net";
 import path from "node:path";
 import fs from "node:fs";
 import { production, type Source, type Input } from "./catalog/index.ts";
@@ -34,10 +35,13 @@ type Options = {
   source?: Source;
   open?: Open;
   secret?: string;
+  publicIp?: string;
   limit?: number;
   log?: boolean;
 };
 export function server(o: Options = {}) {
+  if (o.publicIp && (o.secret || !isIPv4(o.publicIp)))
+    throw Error("公网模式需要独立的 IPv4 地址，不能与受邀网关共用");
   const root = path.resolve(o.root || process.env.DATA_DIR || ".data");
   fs.mkdirSync(path.join(root, "identity"), { recursive: true, mode: 0o700 });
   const app = Fastify({
@@ -51,6 +55,12 @@ export function server(o: Options = {}) {
   if (o.limit) sessions.limit = o.limit;
   const owners = new WeakMap<FastifyRequest, string>();
   const owner = (req: FastifyRequest) => owners.get(req)!;
+  // Only the public proxy serves this host. It overwrites X-Real-IP.
+  // Rate-limit by address without tying a browser's session to a fixed IP.
+  const isPublic = (req: FastifyRequest) =>
+    !!o.publicIp && req.headers.host === o.publicIp;
+  const rateKey = (req: FastifyRequest) =>
+    isPublic(req) ? String(req.headers["x-real-ip"]) : owner(req).split(":")[0];
   const access = new Map<string, { identity: string; end: number }>();
   const buckets = new Map<string, { count: number; end: number }>();
   const budgets = {
@@ -220,6 +230,8 @@ export function server(o: Options = {}) {
     )
       return;
     let identity = "local";
+    const external = isPublic(r);
+    if (external && !isIPv4(String(r.headers["x-real-ip"]))) throw denied();
     if (o.secret) {
       const token = Buffer.from(String(r.headers["x-gateway"] || ""));
       const ref = Buffer.from(o.secret);
@@ -235,17 +247,18 @@ export function server(o: Options = {}) {
       }
     }
     if (!["GET", "HEAD"].includes(r.method)) {
-      const expected = (o.secret ? "https://" : "http://") + r.headers.host;
+      const expected =
+        (o.secret || external ? "https://" : "http://") + r.headers.host;
       if (
         r.headers.origin !== expected ||
         r.headers["sec-fetch-site"] === "cross-site"
       )
         throw denied();
     }
-    let sid =
-      /(?:^|; *)hg_view=([a-f0-9]{48})(?:;|$)/.exec(
-        r.headers.cookie || "",
-      )?.[1] || "";
+    const cookie = external
+      ? /(?:^|; *)__Host-hg_view=([a-f0-9]{48})(?:;|$)/
+      : /(?:^|; *)hg_view=([a-f0-9]{48})(?:;|$)/;
+    let sid = cookie.exec(r.headers.cookie || "")?.[1] || "";
     const current = access.get(sid);
     if (
       !current ||
@@ -263,10 +276,10 @@ export function server(o: Options = {}) {
       access.set(sid, { identity, end: Date.now() + 86400000 });
       reply.header(
         "Set-Cookie",
-        "hg_view=" +
+        (external ? "__Host-hg_view=" : "hg_view=") +
           sid +
           "; HttpOnly; Path=/; SameSite=Strict" +
-          (o.secret ? "; Secure" : ""),
+          (o.secret || external ? "; Secure" : ""),
       );
     } else current.end = Date.now() + 86400000;
     owners.set(r, identity + ":" + sid);
@@ -274,7 +287,7 @@ export function server(o: Options = {}) {
       const state =
         r.routeOptions.url.startsWith(prefix + "/playbacks/") &&
         (r.method === "GET" || r.routeOptions.url.endsWith("/measurement"));
-      throttle(identity, state || r.method === "DELETE" ? "state" : "api");
+      throttle(rateKey(r), state || r.method === "DELETE" ? "state" : "api");
     }
   });
   app.get("/health", async (_, reply) => {
@@ -377,7 +390,7 @@ export function server(o: Options = {}) {
       s.stop.signal.removeEventListener("abort", stop),
     );
     try {
-      throttle(who.split(":")[0], "media");
+      throttle(rateKey(r), "media");
       const reader = await s.job.ready.promise;
       signal.throwIfAborted();
       const size = reader.size;

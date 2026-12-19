@@ -1,0 +1,37 @@
+services:
+  app:
+    environment:
+      PUBLIC_IP: ${PUBLIC_IP:?Set the host public IPv4 address}
+      PLAY_LIMIT: ${PUBLIC_PLAY_LIMIT:-5}
+    mem_limit: 1g
+    logging: &rotation
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+  public:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    depends_on:
+      app:
+        condition: service_healthy
+    restart: unless-stopped
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    mem_limit: 256m
+    logging: *rotation
+    environment:
+      PUBLIC_IP: ${PUBLIC_IP:?Set the host public IPv4 address}
+    ports:
+      - "${PUBLIC_IP}:3100:3100"
+      - "${PUBLIC_IP}:443:443"
+    volumes:
+      - ./ops/Caddyfile:/etc/caddy/Caddyfile:ro
+      - certificates:/data
+    tmpfs:
+      - /config:size=4m
+      - /tmp:size=8m
+
+volumes:
+  certificates:

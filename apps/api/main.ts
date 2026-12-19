@@ -13,7 +13,7 @@ if (
     number("PLAY_LIMIT", 1) > number("VERIFIED_LIMIT", 1))
 )
   throw Error("多人容量未经核定");
-const { app } = server({ secret, log: true });
+const { app } = server({ secret, publicIp: process.env.PUBLIC_IP, log: true });
 for (const evt of ["SIGTERM", "SIGINT"])
   process.once(evt, () => {
     void app.close();
