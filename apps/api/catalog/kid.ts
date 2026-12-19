@@ -13,6 +13,7 @@ type Tier = {
   pixelHeight: number;
   key: string;
   size: number;
+  fileHash?: unknown;
   bitrate: number;
   url: string;
   backupUrl?: string;
@@ -48,15 +49,36 @@ export function parseTracks(text: string, id: string) {
         // An invalid optional endpoint must not discard a usable track.
       }
     }
+    // A playback URL is temporary. Only reuse a file across URL rotations
+    // when the provider also identifies this exact representation.
+    const size = Number.isSafeInteger(t.size) && t.size > 0 ? t.size : null;
+    const fingerprint =
+      size &&
+      typeof t.fileHash === "string" &&
+      /^(?:[a-f\d]{32}|[a-f\d]{64})$/i.test(t.fileHash) &&
+      !/^0+$/.test(t.fileHash)
+        ? t.fileHash.toLowerCase()
+        : null;
     return [
       {
         codec: t.codec,
         width: t.pixelWidth,
         height: t.pixelHeight,
         definition: t.key,
-        size: Number.isSafeInteger(t.size) && t.size > 0 ? t.size : null,
+        size,
         bitrate: Number.isFinite(t.bitrate) && t.bitrate > 0 ? t.bitrate : null,
-        resource: hash(url),
+        resource: fingerprint
+          ? hash(
+              [
+                "kid",
+                fingerprint,
+                size,
+                t.codec,
+                t.pixelWidth,
+                t.pixelHeight,
+              ].join(":"),
+            )
+          : hash(url),
         url,
         backupUrl,
         encrypt: !!t.descriptor,
@@ -92,10 +114,20 @@ export async function kidTracks(id: string) {
     );
   try {
     const identity = await device.getPlaybackDevice();
-    const r = await http.send({
-      ...tab.request(id, identity),
-      playbackPool: true,
-    });
+    const r = await http
+      .send({
+        ...tab.request(id, identity),
+        playbackPool: true,
+      })
+      .catch((e: NodeJS.ErrnoException) => {
+        if (
+          ["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EAI_AGAIN"].includes(
+            e.code || "",
+          )
+        )
+          throw new Fault(503, "SOURCE_NETWORK", "播放信息连接暂时中断", 2000);
+        throw e;
+      });
     if (r.status === 401 || r.status === 403)
       throw new Fault(403, "SOURCE_DENIED", "该集目前无法访问");
     if (r.status === 429 || (r.status === 503 && r.header("retry-after"))) {

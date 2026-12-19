@@ -132,6 +132,7 @@ function tiersOf(model) {
       codec,
       bitrate: Number(meta.bitrate) || 0,
       size: Number(meta.size) || 0,
+      fileHash: meta.file_hash,
       url,
       backupUrl: typeof item.backup_url === "string" ? item.backup_url.trim() : "",
       descriptor: spade,

@@ -16,7 +16,7 @@ const playbackPool = new https.Agent({
   // Honor Node's opt-in proxy configuration, including NO_PROXY, exactly as
   // the default agent used for registration and the directory does.
   proxyEnv: https.globalAgent.options.proxyEnv,
-  keepAlive: true, timeout: 150000, maxSockets: 8, maxFreeSockets: 2,
+  keepAlive: true, timeout: 15000, maxSockets: 8, maxFreeSockets: 2,
   maxTotalSockets: 16, scheduling: 'lifo',
 });
 
@@ -81,6 +81,7 @@ function sendOnce(req, redirectsLeft) {
       timing.reused = r.reusedSocket;
       mark('headersMs');
       const chunks = [];
+      res.on('error', reject);
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => {
         const buf = Buffer.concat(chunks);
@@ -115,7 +116,7 @@ function sendOnce(req, redirectsLeft) {
         socket.once('secureConnect', () => mark('tlsMs'));
       }
     });
-    r.on('timeout', () => r.destroy(new Error('请求超时')));
+    r.on('timeout', () => r.destroy(Object.assign(new Error('请求超时'), { code: 'ETIMEDOUT' })));
     r.on('error', reject);
     if (body) r.write(body);
     r.end();

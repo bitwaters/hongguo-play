@@ -227,7 +227,14 @@ export async function download(
           (cause === "ECONNRESET" || cause === "ECONNREFUSED")
         ) {
           if (endpoint === "backup") {
-            throw new Fault(502, "MEDIA_ENDPOINTS_FAILED", "主备媒体连接均失败");
+            // Temporary unavailability is distinct from a bad gateway.
+            // Send a concrete delay so the edge can preserve the API error.
+            throw new Fault(
+              503,
+              "MEDIA_ENDPOINTS_FAILED",
+              "主备媒体连接均失败",
+              2000,
+            );
           }
           const backup = mediaTarget(policy.backupUrl);
           if (backup.href !== initial.href && (await retry("MEDIA_BACKUP"))) {

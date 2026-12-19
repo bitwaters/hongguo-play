@@ -195,3 +195,34 @@ test("Cloudflare requires a valid host and public mode", () => {
     );
   }
 });
+
+test("anonymous sessions slide with activity, expire after 24 hours and can be renewed from the site", async (t) => {
+  const app = setup(t);
+  const start = Date.now();
+  let now = start;
+  t.mock.method(Date, "now", () => now);
+  const [first] = (await app.inject({ url, headers })).cookies;
+  const touch = (value: string) =>
+    app.inject({
+      method: "DELETE",
+      url: "/api/v1/prewarm/unused",
+      headers: { ...headers, origin: "https://" + host },
+      cookies: { [first.name]: value },
+    });
+  const day = 86400000;
+  now += day - 1;
+  assert.equal((await touch(first.value)).statusCode, 204);
+  now += 1000;
+  assert.equal((await touch(first.value)).statusCode, 204);
+  now += day;
+  assert.equal((await touch(first.value)).statusCode, 401);
+  const refreshed = await app.inject({
+    url,
+    headers,
+    cookies: { [first.name]: first.value },
+  });
+  const [second] = refreshed.cookies;
+  assert.notEqual(second.value, first.value);
+  assert.equal((await touch(second.value)).statusCode, 204);
+  assert.equal((await touch(first.value)).statusCode, 401);
+});

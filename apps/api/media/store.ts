@@ -308,6 +308,8 @@ export class Store {
     j.ready.promise.catch(() => {});
     if (fs.existsSync(dest)) {
       try {
+        if (Date.now() - fs.statSync(dest).mtimeMs >= this.ttl)
+          throw Error("expired cache");
         const size = validate(dest);
         if (!media.encrypt && track.bytes && size !== track.bytes)
           throw Error("bad cache");

@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import type { Source } from "../catalog/index.ts";
+import type { Media, Source } from "../catalog/index.ts";
 import {
   choose,
+  side,
   usable,
   type Ability,
   type Playback,
@@ -150,7 +151,13 @@ export class Sessions {
       lastError: s.failure,
     };
   }
-  async select(show: string, id: string, ability: Ability, quality: number) {
+  async select(
+    show: string,
+    id: string,
+    ability: Ability,
+    quality: number,
+    failed?: Session,
+  ) {
     if (
       !ability ||
       !Array.isArray(ability.samples) ||
@@ -174,6 +181,22 @@ export class Sessions {
     const ep = details.episodes.find((e) => e.id === id && e.available);
     if (!ep) throw unavailable();
     const rows = await this.source.resolve(show, ep).catch((e) => {
+      if (failed && e instanceof Fault && e.code === "SOURCE_NETWORK") {
+        // A failed refresh may only reuse a representation already listed
+        // for this visitor and episode. Never fall back after a denial.
+        const existing = this.store
+          .cached(show, id)
+          .filter(
+            ({ track }) =>
+              (!quality || side(track) === quality) &&
+              failed.tracks.some(
+                (t) =>
+                  t.trackId === track.trackId &&
+                  t.resourceVersion === track.resourceVersion,
+              ),
+          );
+        if (existing.length) return existing;
+      }
       if (
         e instanceof Fault &&
         ["SOURCE_EMPTY", "SOURCE_COOLDOWN"].includes(e.code)
@@ -191,7 +214,36 @@ export class Sessions {
         "UNSUPPORTED",
         "当前浏览器无法播放该轨道，请检查视频与音频支持",
       );
-    return { media: rows.find((m) => m.track === chosen)!, tracks };
+    const media = rows.find((m) => m.track === chosen)!;
+    if (failed && !quality && !media.cachedOnly) {
+      // With one automatic retry left, prefer an already complete track of
+      // the current version, then a lower track on a different endpoint.
+      const options = rows
+        .filter(
+          (m) => tracks.includes(m.track) && side(m.track) <= side(chosen),
+        )
+        .sort((a, b) => side(b.track) - side(a.track));
+      const cached = this.store.cached(show, id);
+      const hit = options.find((m) =>
+        cached.some(
+          (c) =>
+            c.track.trackId === m.track.trackId &&
+            c.track.resourceVersion === m.track.resourceVersion,
+        ),
+      );
+      if (hit) return { media: hit, tracks };
+      const previous = failed.job.media;
+      const hosts = [previous.url, previous.backupUrl]
+        .filter(Boolean)
+        .map((u) => new URL(u!).hostname);
+      const different = (m: Media) =>
+        m.url && !hosts.includes(new URL(m.url).hostname);
+      if (!different(media)) {
+        const alt = options.find(different);
+        if (alt) return { media: alt, tracks };
+      }
+    }
+    return { media, tracks };
   }
   async start(
     owner: string,
@@ -244,6 +296,14 @@ export class Sessions {
         episodeId,
         ability,
         quality,
+        retryCount > 0 &&
+          prior &&
+          prior.show === seriesId &&
+          prior.ep === episodeId &&
+          prior.state === "failed" &&
+          prior.failure?.errorCode === "MEDIA_ENDPOINTS_FAILED"
+          ? prior
+          : undefined,
       );
       if (prior?.state === "closed")
         throw new Fault(410, "EXPIRED", "播放会话已结束");
