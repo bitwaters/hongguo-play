@@ -194,3 +194,62 @@ test("a repeated URL cannot revive an expired file or mix two versions", async (
   assert.throws(() => store.attach("s", "e", m), { code: "SOURCE_COOLDOWN" });
   assert.deepEqual(store.cached("s", "e"), []);
 });
+
+test("a pending Range request gets the source fault and delay before the session closes", async (t) => {
+  const { server } = await import("../apps/api/server.ts");
+  const root = mkdtempSync(join(tmpdir(), "hg-pending-"));
+  const pending = Promise.withResolvers<Response>();
+  const source = {
+    detail: async () => ({ episodes: [{ id: "ep", available: true }] }),
+    resolve: async () => [current],
+  } as unknown as Source;
+  const { app, sessions } = server({
+    root,
+    source,
+    open: () => pending.promise,
+  });
+  t.after(async () => {
+    await app.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  // Make the upstream fail only after the HTTP handler is awaiting job.ready.
+  app.addHook("preHandler", async (r) => {
+    if (r.url.startsWith("/stream/"))
+      setImmediate(() =>
+        pending.reject(
+          new Fault(503, "MEDIA_ENDPOINTS_FAILED", "暂时不可用", 2000),
+        ),
+      );
+  });
+  const origin = await app.listen({ host: "127.0.0.1", port: 0 });
+  const home = await fetch(origin + "/api/v1/instance");
+  const cookie = home.headers.get("set-cookie")!.split(";")[0];
+  await home.json();
+  const result = await fetch(origin + "/api/v1/playbacks", {
+    method: "POST",
+    headers: { origin, cookie, "content-type": "application/json" },
+    body: JSON.stringify({
+      seriesId: "series",
+      episodeId: "ep",
+      ability,
+      quality: 720,
+    }),
+  });
+  assert.equal(result.status, 200);
+  const p = (await result.json()) as { path: string; sessionId: string };
+  const r = await fetch(origin + p.path, {
+    headers: { cookie, range: "bytes=0-262143" },
+    signal: AbortSignal.timeout(3000),
+  });
+  assert.equal(r.status, 503);
+  assert.equal(r.headers.get("retry-after"), "2");
+  assert.equal(
+    ((await r.json()) as { errorCode: string }).errorCode,
+    "MEDIA_ENDPOINTS_FAILED",
+  );
+  assert.equal(sessions.count, 0);
+  const state = await fetch(origin + "/api/v1/playbacks/" + p.sessionId, {
+    headers: { cookie },
+  });
+  assert.equal(((await state.json()) as { state: string }).state, "failed");
+});

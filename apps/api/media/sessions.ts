@@ -99,9 +99,11 @@ export class Sessions {
   }
   release(s: Session, state: Playback["state"] = "closed") {
     if (s.stop.signal.aborted) return;
-    s.stop.abort();
+    // Abort listeners run synchronously. An unanswered HTTP Range must see
+    // "failed" here so the handler can still send the fault and Retry-After.
     s.state = state;
     s.rev++;
+    s.stop.abort();
     // The proxy can delay the browser's retry for 60s. Keep the failed ID
     // available for replacement without holding a slot or a media reader.
     s.expires =

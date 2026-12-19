@@ -132,3 +132,18 @@ docker compose -f compose.yaml -f compose.gateway.yaml ps
 - [原参考项目](https://github.com/sunnysky123/hongguo-web) 的相关代码采用 [MIT](packages/source/LICENSE)。
 - [kid 模块来源与改动说明](packages/source/kid/NOTICE.md)、[GPL-3.0-only](packages/source/kid/LICENSE) 和 [组件原声明](packages/source/kid/sign/NOTICE.md)。
 - 浏览器播放器包含 [hevc.js MIT 声明](packages/player/vendor/hevcjs.LICENSE) 和 [MP4Box.js BSD 3 条款](packages/player/vendor/MP4Box.LICENSE)。
+
+## 隔离并发测试
+
+[ops/capacity.mjs](ops/capacity.mjs) 在一次性进程内启动回环 HTTP 服务，仅使用标准输入的本地 MP4，不读取实际站点的内容、用户或缓存。按 1、5、10、30、50、100 路分别测试同集、异集和带搜索、预热的混合访问，每组分首次读取和缓存读取。模拟源延迟为 50 毫秒。指标包括首个 256 KiB 分段完成时间、排队时间、峰值内存和下载量。该测试不含浏览器解码、真实片源和互联网耗时，不能用来直接调高生产并发。
+
+在项目根目录，选择与受测源码一致的应用镜像和一份 256 KiB 至 1 MiB 的合成 MP4，设置环境变量 `IMAGE` 和 `SAMPLE` 后执行。放宽的请求频率仅用于无外网隔离容器，防止同一个回环 IP 的请求提前达到限额。
+
+~~~bash
+docker run --rm -i --read-only --network none --cap-drop ALL \
+  --security-opt no-new-privileges --memory 512m --cpus 0.65 --pids-limit 80 \
+  --tmpfs /tmp:rw,nosuid,nodev,size=192m,mode=1777 \
+  -e API_RPM=10000 -e STATE_RPM=10000 -e MEDIA_RPM=10000 -e DOWNLOAD_LIMIT=3 \
+  --mount "type=bind,src=$PWD/ops/capacity.mjs,dst=/app/ops/capacity.mjs,readonly" \
+  "$IMAGE" node ops/capacity.mjs < "$SAMPLE"
+~~~

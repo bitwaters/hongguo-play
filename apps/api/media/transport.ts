@@ -210,13 +210,17 @@ export async function download(
         });
       } catch (e) {
         const f = problem(deadline.signal.reason ?? e, signal, "open");
+        const err = e as { cause?: { code?: string }; code?: string } | null;
+        const cause = err?.cause?.code ?? err?.code;
         trace({
           ...fields,
           ms: Math.round(performance.now() - start),
           code: f instanceof Fault ? f.code : "CANCELLED",
+          connection:
+            cause === "ECONNRESET" || cause === "ECONNREFUSED"
+              ? cause
+              : undefined,
         });
-        const err = e as { cause?: { code?: string }; code?: string } | null;
-        const cause = err?.cause?.code ?? err?.code;
         if (
           endpoint &&
           policy.backupUrl &&
