@@ -126,6 +126,73 @@ test("failure after a backup redirect is not an unreachable pair", async () => {
   });
   assert.deepEqual(calls, [primary, backup, edge]);
 });
+
+test("a delayed proxy retry can replace a failed session without reserving a slot", async (t) => {
+  let now = 1_000_000;
+  t.mock.method(Date, "now", () => now);
+  const previous = process.env.FAILED_SESSION_MS;
+  process.env.FAILED_SESSION_MS = "90000";
+  t.after(() => {
+    if (previous === undefined) delete process.env.FAILED_SESSION_MS;
+    else process.env.FAILED_SESSION_MS = previous;
+  });
+  let detached = 0;
+  const media = {
+    ...tracks(backup)[0],
+    track: {
+      trackId: "720",
+      width: 720,
+      height: 1280,
+      codec: "hevc" as const,
+      bitrate: null,
+      bytes: null,
+      resourceVersion: "1",
+    },
+  };
+  const store = {
+    attach: () => ({
+      media,
+      retryBudget: { used: 0 },
+      ready: Promise.withResolvers(),
+    }),
+    detach: () => {
+      detached++;
+    },
+  } as unknown as Store;
+  const sessions = new Sessions({} as Source, store);
+  sessions.limit = 1;
+  t.mock.method(sessions, "select", async () => ({
+    media,
+    tracks: [media.track],
+  }));
+  const input = { seriesId: "show", episodeId: "ep" };
+  const first = await sessions.start("viewer", input, "open", () => true);
+  const job = sessions.lookup("viewer", first.sessionId).job;
+  job.failure = new Fault(502, "MEDIA_ENDPOINTS_FAILED", "test");
+  sessions.failed(job);
+  assert.equal(sessions.count, 0);
+  assert.equal(detached, 1);
+  now += 60_500;
+  sessions.sweep();
+  assert.throws(() => sessions.lookup("another", first.sessionId), {
+    status: 404,
+  });
+  const next = await sessions.start(
+    "viewer",
+    { ...input, previous: first.sessionId, retryCount: 2 },
+    "retry",
+    () => true,
+  );
+  assert.notEqual(next.sessionId, first.sessionId);
+  assert.equal(sessions.count, 1);
+  assert.equal(detached, 1);
+  now += 29_500;
+  sessions.sweep();
+  assert.throws(() => sessions.lookup("viewer", first.sessionId), {
+    status: 404,
+  });
+  assert.equal(sessions.count, 1);
+});
 test("no alternate on denial, throttling, certificate or address errors", async () => {
   for (const failure of [
     ...[401, 403, 404, 410, 429].map(

@@ -3,6 +3,7 @@ services:
     environment:
       PUBLIC_IP: ${PUBLIC_IP:?Set the host public IPv4 address}
       CLOUDFLARE_HOST: ${CLOUDFLARE_HOST:-}
+      FAILED_SESSION_MS: ${FAILED_SESSION_MS:-90000}
       PLAY_LIMIT: ${PUBLIC_PLAY_LIMIT:-5}
     mem_limit: 1g
     logging: &rotation

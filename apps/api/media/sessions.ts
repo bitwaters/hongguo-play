@@ -42,6 +42,7 @@ export class Sessions {
   source: Source;
   limit = number("PLAY_LIMIT", 1);
   lease = number("LEASE_MS", 90000);
+  private readonly failedRetention = number("FAILED_SESSION_MS", 60000, 60000);
   pending = 0;
   constructor(source: Source, store: Store) {
     this.source = source;
@@ -100,7 +101,10 @@ export class Sessions {
     s.stop.abort();
     s.state = state;
     s.rev++;
-    s.expires = Date.now() + 60000;
+    // The proxy can delay the browser's retry for 60s. Keep the failed ID
+    // available for replacement without holding a slot or a media reader.
+    s.expires =
+      Date.now() + (state === "failed" ? this.failedRetention : 60000);
     if (s.warm) this.drop(s.warm);
     this.store.detach(s.job);
   }

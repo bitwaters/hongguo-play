@@ -53,6 +53,8 @@ curl -fsSI "http://${PUBLIC_IP}:3100/"
 
 公网配置中的 `PUBLIC_PLAY_LIMIT` 默认为 5 个活跃会话，下载仍受 `DOWNLOAD_LIMIT` 限制。按目标机实测调整，并在更新和回退时沿用两份 Compose 配置。仅修改 Caddyfile 时要重建 `public` 容器以重新载入配置。
 
+公网模式下 `FAILED_SESSION_MS` 默认为 90000 毫秒，给等待 60 秒后重试的浏览器留出网络延迟余量。失败时立即释放播放名额和媒体引用，仅保留失败会话记录供原访客重试。正常关闭和过期会话仍保留 60 秒。
+
 ### 通过 Cloudflare 和本机 Nginx 访问 HTTPS 域名
 
 已有 Cloudflare 代理的站点可以在上述公网配置中设置 `CLOUDFLARE_HOST`，填写完整域名，例如 `watch.example.com`。在执行 Compose 命令前导出该变量或在部署环境文件中设置。保持 `PUBLIC_IP` 和两份 Compose 配置，原 IP 入口仍可用。Cloudflare 提供域名证书，无需加载 IP 证书配置。
