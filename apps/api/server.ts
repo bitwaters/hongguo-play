@@ -10,6 +10,7 @@ import { Readable } from "node:stream";
 import { isIPv4 } from "node:net";
 import path from "node:path";
 import fs from "node:fs";
+import { cloudflareVisitor } from "./cloudflare.ts";
 import { production, type Source, type Input } from "./catalog/index.ts";
 import { Store, range, type Open } from "./media/store.ts";
 import { Sessions } from "./media/sessions.ts";
@@ -36,12 +37,21 @@ type Options = {
   open?: Open;
   secret?: string;
   publicIp?: string;
+  cloudflareHost?: string;
   limit?: number;
   log?: boolean;
 };
 export function server(o: Options = {}) {
   if (o.publicIp && (o.secret || !isIPv4(o.publicIp)))
     throw Error("公网模式需要独立的 IPv4 地址，不能与受邀网关共用");
+  const domain = o.cloudflareHost?.trim().toLowerCase();
+  if (
+    domain &&
+    (!o.publicIp ||
+      domain.length > 253 ||
+      !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(domain))
+  )
+    throw Error("CLOUDFLARE_HOST 需要公网模式和不含协议、端口或路径的域名");
   const root = path.resolve(o.root || process.env.DATA_DIR || ".data");
   fs.mkdirSync(path.join(root, "identity"), { recursive: true, mode: 0o700 });
   const app = Fastify({
@@ -53,16 +63,12 @@ export function server(o: Options = {}) {
     store = new Store(root, o.open);
   const sessions = new Sessions(source, store);
   if (o.limit) sessions.limit = o.limit;
-  const owners = new WeakMap<FastifyRequest, string>();
-  const owner = (req: FastifyRequest) => owners.get(req)!;
-  // Only the public proxy serves this host. It overwrites X-Real-IP.
-  // Rate-limit by address without tying a browser's session to a fixed IP.
-  const isPublic = (req: FastifyRequest) =>
-    !!o.publicIp &&
-    (req.headers.host === o.publicIp ||
-      req.headers.host === o.publicIp + ":3100");
-  const rateKey = (req: FastifyRequest) =>
-    isPublic(req) ? String(req.headers["x-real-ip"]) : owner(req).split(":")[0];
+  // Share the API and media limits per visitor, independently of session IDs.
+  const viewers = new WeakMap<
+    FastifyRequest,
+    { owner: string; rateKey: string }
+  >();
+  const owner = (req: FastifyRequest) => viewers.get(req)!.owner;
   const access = new Map<string, { identity: string; end: number }>();
   const buckets = new Map<string, { count: number; end: number }>();
   const budgets = {
@@ -226,16 +232,36 @@ export function server(o: Options = {}) {
         "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; worker-src 'self'; base-uri 'none'; frame-ancestors 'none'",
       )
       .header("X-Request-ID", r.id);
-    if (
-      address === "/health" &&
-      ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(r.ip)
-    )
-      return;
-    let identity = "local";
-    const external = isPublic(r);
-    const publicTLS = external && r.headers.host === o.publicIp;
-    if (external && !isIPv4(String(r.headers["x-real-ip"]))) throw denied();
-    if (external) identity = publicTLS ? "https" : "http";
+    let identity = "local",
+      visitor: string | undefined;
+    const host = r.headers.host?.toLowerCase();
+    const viaCloudflare = !!domain && r.hostname.toLowerCase() === domain;
+    if (address === "/health") {
+      if (viaCloudflare) throw unavailable();
+      if (["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(r.ip)) return;
+    }
+    const publicTLS = viaCloudflare || (!!o.publicIp && host === o.publicIp);
+    if (viaCloudflare) {
+      const edge = cloudflareVisitor(r.headers);
+      if (
+        host !== domain &&
+        host !== domain + (edge.scheme === "https" ? ":443" : ":80")
+      )
+        throw denied();
+      if (!r.url.startsWith("/")) throw bad();
+      if (edge.scheme === "http")
+        return reply.redirect("https://" + domain + r.url, 308);
+      identity = "cloudflare";
+      visitor = edge.visitor;
+      reply.header("X-Robots-Tag", "noindex, nofollow");
+    } else if (
+      o.publicIp &&
+      (host === o.publicIp || host === o.publicIp + ":3100")
+    ) {
+      visitor = String(r.headers["x-real-ip"]);
+      if (!isIPv4(visitor)) throw denied();
+      identity = publicTLS ? "https" : "http";
+    }
     if (o.secret) {
       const token = Buffer.from(String(r.headers["x-gateway"] || ""));
       const ref = Buffer.from(o.secret);
@@ -251,8 +277,9 @@ export function server(o: Options = {}) {
       }
     }
     if (!["GET", "HEAD"].includes(r.method)) {
-      const expected =
-        (o.secret || publicTLS ? "https://" : "http://") + r.headers.host;
+      const expected = viaCloudflare
+        ? "https://" + domain
+        : (o.secret || publicTLS ? "https://" : "http://") + r.headers.host;
       if (
         r.headers.origin !== expected ||
         r.headers["sec-fetch-site"] === "cross-site"
@@ -286,12 +313,13 @@ export function server(o: Options = {}) {
           (o.secret || publicTLS ? "; Secure" : ""),
       );
     } else current.end = Date.now() + 86400000;
-    owners.set(r, identity + ":" + sid);
+    const rateKey = visitor ?? identity;
+    viewers.set(r, { owner: identity + ":" + sid, rateKey });
     if (r.routeOptions.url?.startsWith(prefix)) {
       const state =
         r.routeOptions.url.startsWith(prefix + "/playbacks/") &&
         (r.method === "GET" || r.routeOptions.url.endsWith("/measurement"));
-      throttle(rateKey(r), state || r.method === "DELETE" ? "state" : "api");
+      throttle(rateKey, state || r.method === "DELETE" ? "state" : "api");
     }
   });
   app.get("/health", async (_, reply) => {
@@ -394,7 +422,7 @@ export function server(o: Options = {}) {
       s.stop.signal.removeEventListener("abort", stop),
     );
     try {
-      throttle(rateKey(r), "media");
+      throttle(viewers.get(r)!.rateKey, "media");
       const reader = await s.job.ready.promise;
       signal.throwIfAborted();
       const size = reader.size;

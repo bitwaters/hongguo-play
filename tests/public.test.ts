@@ -8,9 +8,14 @@ import { server } from "../apps/api/server.ts";
 const host = "192.0.2.10";
 const headers = { host, "x-real-ip": "198.51.100.10" };
 const url = "/api/v1/instance";
-function setup(t: TestContext) {
+function setup(t: TestContext, cloudflareHost?: string) {
   const root = mkdtempSync(join(tmpdir(), "hg-public-"));
-  const { app } = server({ root, webRoot: root, publicIp: host });
+  const { app } = server({
+    root,
+    webRoot: root,
+    publicIp: host,
+    cloudflareHost,
+  });
   t.after(async () => {
     await app.close();
     rmSync(root, { recursive: true, force: true });
@@ -83,4 +88,110 @@ test("anonymous viewers on different addresses have separate request budgets", a
 test("public mode cannot replace the invitation gateway", () => {
   assert.throws(() => server({ publicIp: host, secret: "test" }), /受邀网关/);
   assert.throws(() => server({ publicIp: "invalid" }), /IPv4/);
+});
+
+const domain = "watch.example.com";
+const edge = {
+  host: domain,
+  "x-real-ip": "173.245.48.8",
+  "x-forwarded-proto": "http",
+  "cf-connecting-ip": "2001:db8::64",
+  "cf-visitor": '{"scheme":"https"}',
+};
+
+test("Cloudflare HTTPS over HTTP issues a secure cookie and validates the exact browser origin", async (t) => {
+  const app = setup(t, domain);
+  const page = await app.inject({ url, headers: edge });
+  assert.equal(page.statusCode, 200);
+  const [cookie] = page.cookies;
+  assert.equal(cookie.name, "__Host-hg_view");
+  assert.ok(cookie.secure && cookie.httpOnly && cookie.path === "/");
+  const request = (origin: string, host = domain) =>
+    app.inject({
+      method: "DELETE",
+      url: "/api/v1/prewarm/unused",
+      headers: { ...edge, host, origin },
+      cookies: { [cookie.name]: cookie.value },
+    });
+  assert.equal((await request("https://" + domain)).statusCode, 204);
+  assert.equal((await request("http://" + domain)).statusCode, 403);
+  assert.equal(
+    (await request("https://" + domain + ".invalid")).statusCode,
+    403,
+  );
+  assert.equal(
+    (await request("https://" + domain, "another.example.com")).statusCode,
+    403,
+  );
+  assert.equal(
+    (await app.inject({ url: "/health", headers: edge })).statusCode,
+    404,
+  );
+});
+
+test("Cloudflare HTTP redirects to the configured HTTPS domain with the original path and query", async (t) => {
+  const app = setup(t, domain);
+  const path = "/search?q=test&limit=1";
+  const page = await app.inject({
+    url: path,
+    headers: {
+      ...edge,
+      "cf-visitor": '{"scheme":"http"}',
+      "x-forwarded-host": "example.invalid",
+    },
+  });
+  assert.equal(page.statusCode, 308);
+  assert.equal(page.headers.location, "https://" + domain + path);
+  assert.equal(page.cookies.length, 0);
+});
+
+test("unverified Cloudflare headers are rejected and cannot affect direct IP access", async (t) => {
+  const app = setup(t, domain);
+  for (const patch of [
+    { "x-real-ip": "198.51.100.7" },
+    { "cf-visitor": "invalid" },
+    { "cf-visitor": '{"scheme":"ftp"}' },
+    { "cf-connecting-ip": "invalid" },
+  ]) {
+    assert.equal(
+      (await app.inject({ url, headers: { ...edge, ...patch } })).statusCode,
+      403,
+    );
+  }
+  const local = await app.inject({
+    url,
+    headers: { ...edge, host: host + ":3100", "x-real-ip": "198.51.100.7" },
+  });
+  assert.equal(local.statusCode, 200);
+  assert.equal(local.cookies[0].name, "hg_view");
+});
+
+test("Cloudflare visitors sharing a proxy receive separate rate limits", async (t) => {
+  const saved = process.env.API_RPM;
+  process.env.API_RPM = "1";
+  t.after(() => {
+    if (saved === undefined) delete process.env.API_RPM;
+    else process.env.API_RPM = saved;
+  });
+  const app = setup(t, domain);
+  const get = (ip: string) =>
+    app.inject({ url, headers: { ...edge, "cf-connecting-ip": ip } });
+  assert.equal((await get("2001:db8::1")).statusCode, 200);
+  assert.equal((await get("2001:db8::1")).statusCode, 429);
+  assert.equal((await get("192.0.2.1")).statusCode, 200);
+});
+
+test("Cloudflare requires a valid host and public mode", () => {
+  assert.throws(() => server({ cloudflareHost: domain }), /CLOUDFLARE_HOST/);
+  for (const value of [
+    "https://watch.example.com",
+    "*.example.com",
+    "watch.example.com:80",
+    "watch.example.com/",
+  ]) {
+    assert.throws(
+      () => server({ publicIp: host, cloudflareHost: value }),
+      /CLOUDFLARE_HOST/,
+    );
+  }
 });

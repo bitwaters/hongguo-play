@@ -49,9 +49,17 @@ curl -fsSI "http://${PUBLIC_IP}:3100/"
 
 `http://公网IP:3100/` 直接提供页面。HTTP 不加密，网络中间节点可能查看或篡改内容。只用于公开内容，不要输入敏感信息。浏览器缺少 VideoFrame 时，支持离屏画布的浏览器可用同一 HEVC 解码器输出位图。健康接口仅用于本机检查。代理覆盖客户端地址头，服务端按来源 IP 分别限制请求频率。同一出口的用户共享频率额度。
 
-建议优先使用 HTTPS。确认外部可以连通 TCP 443 后，给上面的两条 Compose 命令追加第三份配置文件（放在子命令前）`-f compose.public-tls.yaml`。Caddy 通过 TCP 443 向 Let's Encrypt 申请并自动续签短期 IP 证书。保留 `certificates` 卷，保持 443 可达，首次签发后用 `curl -fsSI "https://${PUBLIC_IP}/"` 和浏览器验证证书及播放。两种协议的会话和浏览器存储相互隔离。
+如需直接为公网 IP 签发 HTTPS 证书，确认外部可以连通 TCP 443 后，给上面的两条 Compose 命令追加第三份配置文件（放在子命令前）`-f compose.public-tls.yaml`。Caddy 通过 TCP 443 向 Let's Encrypt 申请并自动续签短期 IP 证书。保留 `certificates` 卷，保持 443 可达，首次签发后用 `curl -fsSI "https://${PUBLIC_IP}/"` 和浏览器验证证书及播放。两种协议的会话和浏览器存储相互隔离。
 
 公网配置中的 `PUBLIC_PLAY_LIMIT` 默认为 5 个活跃会话，下载仍受 `DOWNLOAD_LIMIT` 限制。按目标机实测调整，并在更新和回退时沿用两份 Compose 配置。仅修改 Caddyfile 时要重建 `public` 容器以重新载入配置。
+
+### 通过 Cloudflare 和本机 Nginx 访问 HTTPS 域名
+
+已有 Cloudflare 代理的站点可以在上述公网配置中设置 `CLOUDFLARE_HOST`，填写完整域名，例如 `watch.example.com`。在执行 Compose 命令前导出该变量或在部署环境文件中设置。保持 `PUBLIC_IP` 和两份 Compose 配置，原 IP 入口仍可用。Cloudflare 提供域名证书，无需加载 IP 证书配置。
+
+本机 Nginx 将站点转发到 `http://127.0.0.1:3100`，保留 Host、Origin、Range、CF-Visitor 和 CF-Connecting-IP，并用 `proxy_set_header X-Real-IP $remote_addr` 覆盖来源地址。此处的 `$remote_addr` 应为 Cloudflare 节点地址。应用用 [Cloudflare 公布的网段](https://www.cloudflare.com/ips/) 核验节点，再依据 CF-Visitor 判断浏览器协议，按访客 IP 限流。网段变更时同步更新 `apps/api/cloudflare.ts`。
+
+域名 HTTP 请求跳转至 HTTPS。浏览器会话使用 Secure、HttpOnly Cookie，写请求须匹配同一个 HTTPS 来源。反代和 CDN 应保留响应中的 Set-Cookie，避免缓存页面、播放 API 和媒体流。若 Cloudflare 通过 HTTP 回源，只有访客至 Cloudflare 这一段使用 TLS。源站具备有效证书后可选择 Full (strict) 加密回源。
 
 ## 配置与数据
 
