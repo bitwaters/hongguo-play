@@ -79,8 +79,28 @@ const request: Request = (url, options) => {
 };
 
 type Trace = (fields: Record<string, unknown>) => void;
+// Short-lived hints about TCP reachability, never URLs or credentials.
+// Only rank the two endpoints already supplied for this same representation.
+export class EndpointHistory {
+  private recent = new Map<string, { score: number; until: number }>();
+  note(host: string, connected: boolean) {
+    this.recent.delete(host);
+    if (this.recent.size >= 128)
+      this.recent.delete(this.recent.keys().next().value!);
+    this.recent.set(host, {
+      score: connected ? 1 : -1,
+      until: Date.now() + (connected ? 300000 : 90000),
+    });
+  }
+  score(host: string) {
+    const row = this.recent.get(host);
+    return row && row.until > Date.now() ? row.score : 0;
+  }
+}
+const upstreamHistory = new EndpointHistory();
 type Policy = {
   request?: Request;
+  history?: EndpointHistory;
   backupUrl?: string;
   headersMs?: number;
   firstByteMs?: number;
@@ -148,6 +168,24 @@ export async function download(
   policy: Policy = {},
 ): Promise<Response> {
   let initial = mediaTarget(url);
+  const history =
+    policy.history ?? (policy.request ? undefined : upstreamHistory);
+  let alternate = policy.backupUrl;
+  if (history && alternate) {
+    let second: URL | undefined;
+    try {
+      second = mediaTarget(alternate);
+    } catch {
+      // Leave the original first choice intact. Recheck on actual fallback.
+    }
+    if (
+      second &&
+      history.score(second.hostname) > history.score(initial.hostname)
+    ) {
+      alternate = initial.href;
+      initial = second;
+    }
+  }
   let firstConnection: "primary" | "backup" | undefined = "primary";
   const stop = new AbortController();
   const signal = AbortSignal.any([parent, stop.signal]);
@@ -223,13 +261,13 @@ export async function download(
         });
         if (
           endpoint &&
-          policy.backupUrl &&
           !signal.aborted &&
           !deadline.signal.aborted &&
           f instanceof Fault &&
           f.code === "MEDIA_CONNECT" &&
           (cause === "ECONNRESET" || cause === "ECONNREFUSED")
         ) {
+          history?.note(u.hostname, false);
           if (endpoint === "backup") {
             // Temporary unavailability is distinct from a bad gateway.
             // Send a concrete delay so the edge can preserve the API error.
@@ -240,17 +278,21 @@ export async function download(
               2000,
             );
           }
-          const backup = mediaTarget(policy.backupUrl);
-          if (backup.href !== initial.href && (await retry("MEDIA_BACKUP"))) {
-            initial = backup;
-            firstConnection = "backup";
-            return chain(null);
+          if (alternate) {
+            const backup = mediaTarget(alternate);
+            if (backup.href !== initial.href && (await retry("MEDIA_BACKUP"))) {
+              initial = backup;
+              firstConnection = "backup";
+              return chain(null);
+            }
           }
+          throw new Fault(503, "MEDIA_CONNECT", "媒体连接暂时中断", 2000);
         }
         throw f;
       } finally {
         clearTimeout(timer);
       }
+      if (endpoint && r.status === 200) history?.note(u.hostname, true);
       trace({
         ...fields,
         status: r.status,

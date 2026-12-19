@@ -5,7 +5,7 @@ import type { Source } from "../apps/api/catalog/index.ts";
 import type { Job, Store } from "../apps/api/media/store.ts";
 import { Sessions } from "../apps/api/media/sessions.ts";
 import { Fault } from "../apps/api/common.ts";
-import { download } from "../apps/api/media/transport.ts";
+import { download, EndpointHistory } from "../apps/api/media/transport.ts";
 
 const primary = "https://primary.fqnovelvod.com/episode?slot=1";
 const backup = "https://backup.fqnovelvod.com/episode?slot=2";
@@ -248,4 +248,74 @@ test("abort cancels a pending fallback", async () => {
     { name: "AbortError" },
   );
   assert.deepEqual(calls, [primary]);
+});
+
+test("recent connections rank only the supplied endpoints and expire", async (t) => {
+  let now = 100;
+  t.mock.method(Date, "now", () => now);
+  const history = new EndpointHistory();
+  const first = mock(connectionError(), new Response("fallback"));
+  await (await download(primary, signal, { ...first.options, history })).text();
+  assert.deepEqual(first.calls, [primary, backup]);
+  const second = mock(new Response("ok"));
+  await (
+    await download(primary, signal, { ...second.options, history })
+  ).text();
+  assert.deepEqual(second.calls, [backup]);
+  assert.equal(second.options.budget.used, 0);
+  const restricted = mock(new Response(null, { status: 403 }));
+  await assert.rejects(
+    download(primary, signal, { ...restricted.options, history }),
+    { code: "MEDIA_DENIED" },
+  );
+  assert.deepEqual(restricted.calls, [backup]);
+  assert.equal(restricted.options.budget.used, 0);
+  const unrelated = mock(new Response("new"));
+  const url = "https://third.fqnovelvod.com/new";
+  await (
+    await download(url, signal, {
+      ...unrelated.options,
+      backupUrl: undefined,
+      history,
+    })
+  ).text();
+  assert.deepEqual(unrelated.calls, [url]);
+  now += 300001;
+  const expired = mock(new Response("fresh"));
+  await (
+    await download(primary, signal, { ...expired.options, history })
+  ).text();
+  assert.deepEqual(expired.calls, [primary]);
+});
+test("an alternate chosen first can only fall back once and never ignores Retry-After", async () => {
+  const history = new EndpointHistory();
+  history.note(new URL(primary).hostname, false);
+  const transient = mock(connectionError(), new Response("back"));
+  assert.equal(
+    await (
+      await download(primary, signal, { ...transient.options, history })
+    ).text(),
+    "back",
+  );
+  assert.deepEqual(transient.calls, [backup, primary]);
+  assert.equal(transient.options.budget.used, 1);
+  history.note(new URL(primary).hostname, false);
+  history.note(new URL(backup).hostname, true);
+  const limited = mock(
+    new Response(null, { status: 429, headers: { "retry-after": "15" } }),
+  );
+  await assert.rejects(
+    download(primary, signal, { ...limited.options, history }),
+    { code: "MEDIA_WAIT", delay: 15000 },
+  );
+  assert.deepEqual(limited.calls, [backup]);
+  const bad = mock(new Response("ok"));
+  await (
+    await download(primary, signal, {
+      ...bad.options,
+      history,
+      backupUrl: "https://outside.invalid/",
+    })
+  ).text();
+  assert.deepEqual(bad.calls, [primary]);
 });

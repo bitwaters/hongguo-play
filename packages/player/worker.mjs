@@ -1,12 +1,15 @@
 import { HEVCDecoder } from './vendor/hevcjs.mjs';
+import loadDecoder from './vendor/hevc-decode.mjs';
 import { bitmapRenderer } from './bitmap.mjs';
 import { annexB, displayTimeline, openTracks, keyBefore, sampleAnnexB } from './demux.mjs';
 
 import { MediaPages } from './source.mjs';
 const decoderOptions = {
-  wasmUrl: new URL('./vendor/hevc-decode.mjs', import.meta.url).href,
   wasmBinaryUrl: new URL('./vendor/hevc-decode.wasm', import.meta.url).href,
 };
+// Use the decoder's factory hook so startup and seeks share this Worker's
+// module instance, including when the source files are bundled for release.
+self.HEVCDecoderModule = loadDecoder;
 
 const pool = [];
 const bitmap = self.VideoFrame ? null : bitmapRenderer();
@@ -18,8 +21,7 @@ async function open(url) {
   pages = new MediaPages(url);
   // This worker exists only on the HEVC software path. Share the same module
   // promise with HEVCDecoder.create while fetching the first media page.
-  void import('./vendor/hevc-decode.mjs')
-    .then(m => m.default({locateFile:()=>decoderOptions.wasmBinaryUrl}))
+  void loadDecoder({locateFile:()=>decoderOptions.wasmBinaryUrl})
     .catch(()=>{}); // The regular create call reports failures through the player.
   const tracks = await openTracks(pages);
   if (!tracks) return postMessage({ type: 'native' });
