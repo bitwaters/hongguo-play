@@ -25,7 +25,6 @@ services:
       PUBLIC_IP: ${PUBLIC_IP:?Set the host public IPv4 address}
     ports:
       - "${PUBLIC_IP}:3100:3100"
-      - "${PUBLIC_IP}:443:443"
     volumes:
       - ./ops/Caddyfile:/etc/caddy/Caddyfile:ro
       - certificates:/data

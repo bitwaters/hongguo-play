@@ -44,6 +44,25 @@ test("public HTTPS sessions require the proxy and matching origin", async (t) =>
   assert.ok(!local.cookies[0].secure);
 });
 
+test("the public HTTP origin works independently of HTTPS certificate availability", async (t) => {
+  const app = setup(t);
+  const http = { ...headers, host: host + ":3100" };
+  const page = await app.inject({ url, headers: http });
+  assert.equal(page.statusCode, 200);
+  const [cookie] = page.cookies;
+  assert.equal(cookie.name, "hg_view");
+  assert.ok(!cookie.secure && cookie.httpOnly);
+  const request = (origin: string) =>
+    app.inject({
+      method: "DELETE",
+      url: "/api/v1/prewarm/unused",
+      headers: { ...http, origin },
+      cookies: { [cookie.name]: cookie.value },
+    });
+  assert.equal((await request("https://" + host)).statusCode, 403);
+  assert.equal((await request("http://" + http.host)).statusCode, 204);
+});
+
 test("anonymous viewers on different addresses have separate request budgets", async (t) => {
   const saved = process.env.API_RPM;
   process.env.API_RPM = "1";

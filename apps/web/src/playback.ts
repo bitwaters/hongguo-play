@@ -26,10 +26,12 @@ export function capabilities(v: HTMLVideoElement, samples: number[]): Ability {
     h264: can("avc1.64001f,mp4a.40.2"),
     hevc: can("hvc1.1.6.L93.B0,mp4a.40.2"),
     soft: !!(
-      window.isSecureContext &&
       simd &&
       window.Worker &&
-      window.VideoFrame &&
+      (typeof window.VideoFrame === "function" ||
+        (typeof window.ImageBitmap === "function" &&
+          typeof window.OffscreenCanvas?.prototype.transferToImageBitmap ===
+            "function")) &&
       window.MediaSource &&
       MediaSource.isTypeSupported('audio/mp4; codecs="mp4a.40.2"')
     ),

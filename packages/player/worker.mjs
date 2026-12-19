@@ -1,4 +1,5 @@
 import { HEVCDecoder } from './vendor/hevcjs.mjs';
+import { bitmapRenderer } from './bitmap.mjs';
 import { annexB, displayTimeline, openTracks, keyBefore, sampleAnnexB } from './demux.mjs';
 
 import { MediaPages } from './source.mjs';
@@ -8,12 +9,12 @@ const decoderOptions = {
 };
 
 const pool = [];
+const bitmap = self.VideoFrame ? null : bitmapRenderer();
 let pages, track, fragment, decoder, timeline, cursor, target;
 let epoch = 0, credit = 0, scheduled = false, flushed = false;
 let pending = [];
 
 async function open(url) {
-  if (!self.VideoFrame) throw Error('软解需要支持 VideoFrame 的浏览器，请使用 HTTPS 或 localhost');
   pages = new MediaPages(url);
   // This worker exists only on the HEVC software path. Share the same module
   // promise with HEVCDecoder.create while fetching the first media page.
@@ -69,12 +70,12 @@ function output(picture) {
   if (bitDepth !== 8 || chromaWidth !== Math.ceil(width / 2) || chromaHeight !== Math.ceil(height / 2)) {
     throw Error('软解仅支持 8 位 4:2:0 视频');
   }
-  const frame = new VideoFrame(packed, {
+  const frame = bitmap ? bitmap(packed, width, height) : new VideoFrame(packed, {
     format: 'I420', timestamp: pts, duration, codedWidth: width, codedHeight: height,
     colorSpace: { matrix: 'bt709', fullRange: false },
   });
   credit--;
-  postMessage({ type: 'frame', epoch, frame }, [frame]);
+  postMessage({ type: 'frame', epoch, frame, pts, duration }, [frame]);
 }
 
 async function step(current) {
@@ -96,7 +97,7 @@ async function step(current) {
   while (pending.length && credit > 0) {
     const picture = pending.shift();
     output(picture);
-    // VideoFrame snapshots the buffer. Keep at most two for subsequent drains.
+    // Both render paths snapshot the buffer. Keep at most two for subsequent drains.
     if (picture.packed && pool.length < 2) pool.push(picture.packed);
   }
   if (flushed && !pending.length) {

@@ -37,17 +37,19 @@ ssh -N -L 13100:127.0.0.1:3100 user@server
 
 此分支的 [公网部署配置](compose.public.yaml) 允许任何人免口令浏览和播放。启用前确认内容授权、流量预算和目标地址。它与受邀网关互斥。基础配置仍只监听回环地址。
 
-在已检出本分支的部署目录使用以下命令。将示例地址替换为直接分配给服务器的公网 IPv4，确认该地址的 TCP 443 和 3100 可用。若使用现有 Compose 项目，沿用同一项目名和数据卷。
+在已检出本分支的部署目录使用以下命令。将示例地址替换为直接分配给服务器的公网 IPv4，确认该地址的 TCP 3100 可用。若使用现有 Compose 项目，沿用同一项目名和数据卷。
 
 ~~~bash
 export PUBLIC_IP=192.0.2.10
 export VERSION="1.2.0-rc.15.1-$(git rev-parse --short=7 HEAD)"
 docker compose -f compose.yaml -f compose.public.yaml config --quiet
 docker compose -f compose.yaml -f compose.public.yaml up -d --build --wait
-curl -fsSI "https://${PUBLIC_IP}/"
+curl -fsSI "http://${PUBLIC_IP}:3100/"
 ~~~
 
-访问 `http://公网IP:3100/` 会跳转到 `https://公网IP/`。Caddy 通过 TCP 443 向 Let's Encrypt 申请并自动续签短期 IP 证书。保留 `certificates` 卷，保持 443 可达，首次签发后另行验证浏览器的证书和播放。健康接口仅用于本机检查。代理覆盖客户端地址头，服务端按来源 IP 分别限制请求频率。同一出口的用户共享频率额度。
+`http://公网IP:3100/` 直接提供页面。HTTP 不加密，网络中间节点可能查看或篡改内容。只用于公开内容，不要输入敏感信息。浏览器缺少 VideoFrame 时，支持离屏画布的浏览器可用同一 HEVC 解码器输出位图。健康接口仅用于本机检查。代理覆盖客户端地址头，服务端按来源 IP 分别限制请求频率。同一出口的用户共享频率额度。
+
+建议优先使用 HTTPS。确认外部可以连通 TCP 443 后，给上面的两条 Compose 命令追加第三份配置文件（放在子命令前）`-f compose.public-tls.yaml`。Caddy 通过 TCP 443 向 Let's Encrypt 申请并自动续签短期 IP 证书。保留 `certificates` 卷，保持 443 可达，首次签发后用 `curl -fsSI "https://${PUBLIC_IP}/"` 和浏览器验证证书及播放。两种协议的会话和浏览器存储相互隔离。
 
 公网配置中的 `PUBLIC_PLAY_LIMIT` 默认为 5 个活跃会话，下载仍受 `DOWNLOAD_LIMIT` 限制。按目标机实测调整，并在更新和回退时沿用两份 Compose 配置。仅修改 Caddyfile 时要重建 `public` 容器以重新载入配置。
 

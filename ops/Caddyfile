@@ -12,18 +12,7 @@
 	}
 }
 
-http://{$PUBLIC_IP}:3100 {
-	redir https://{$PUBLIC_IP}{uri} 308
-}
-
-https://{$PUBLIC_IP} {
-	tls {
-		issuer acme {
-			dir https://acme-v02.api.letsencrypt.org/directory
-			profile shortlived
-			disable_http_challenge
-		}
-	}
+(viewer) {
 	header {
 		-Server
 		X-Robots-Tag "noindex, nofollow"
@@ -37,7 +26,7 @@ https://{$PUBLIC_IP} {
 	}
 	handle @allowed {
 		reverse_proxy app:3100 {
-			header_up Host {$PUBLIC_IP}
+			header_up Host {args[0]}
 			header_up X-Real-IP {remote_host}
 		}
 	}
@@ -45,3 +34,9 @@ https://{$PUBLIC_IP} {
 		respond 404
 	}
 }
+
+http://{$PUBLIC_IP}:3100 {
+	import viewer {$PUBLIC_IP}:3100
+}
+
+import /etc/caddy/*.tls

@@ -1,7 +1,8 @@
 // AAC stays in the media element. Its currentTime is the only playback clock.
 // A bounded queue keeps decoding off the UI thread and caps memory on pause.
 import { attachAudio } from './audio.mjs';
-const CAPACITY = 12;
+// RGBA bitmaps use more memory than the original I420 frames.
+const CAPACITY = globalThis.VideoFrame ? 12 : 6;
 const START_FRAMES = 5;
 const EARLY_US = 5000;
 // Use a spare refresh to present the previous frame when it is still within the A/V budget.
@@ -193,7 +194,16 @@ export function startSoftwareVideo(video, canvas, resume, status, fail, url, nat
       return;
     }
     if (data.epoch !== epoch) { data.frame?.close(); return; }
-    if (data.type === 'frame') queue.push(data.frame);
+    if (data.type === 'frame') {
+      const frame = data.frame;
+      if (frame.timestamp === undefined) {
+        frame.timestamp = data.pts;
+        frame.duration = data.duration;
+        frame.displayWidth = frame.width;
+        frame.displayHeight = frame.height;
+      }
+      queue.push(frame);
+    }
     if (data.type === 'end') {
       done = true;
       if (!queue.length && lastEnd < 0 && video.duration - video.currentTime > 0.1) error('没有可显示的视频帧');

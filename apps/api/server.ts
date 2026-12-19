@@ -58,7 +58,9 @@ export function server(o: Options = {}) {
   // Only the public proxy serves this host. It overwrites X-Real-IP.
   // Rate-limit by address without tying a browser's session to a fixed IP.
   const isPublic = (req: FastifyRequest) =>
-    !!o.publicIp && req.headers.host === o.publicIp;
+    !!o.publicIp &&
+    (req.headers.host === o.publicIp ||
+      req.headers.host === o.publicIp + ":3100");
   const rateKey = (req: FastifyRequest) =>
     isPublic(req) ? String(req.headers["x-real-ip"]) : owner(req).split(":")[0];
   const access = new Map<string, { identity: string; end: number }>();
@@ -231,7 +233,9 @@ export function server(o: Options = {}) {
       return;
     let identity = "local";
     const external = isPublic(r);
+    const publicTLS = external && r.headers.host === o.publicIp;
     if (external && !isIPv4(String(r.headers["x-real-ip"]))) throw denied();
+    if (external) identity = publicTLS ? "https" : "http";
     if (o.secret) {
       const token = Buffer.from(String(r.headers["x-gateway"] || ""));
       const ref = Buffer.from(o.secret);
@@ -248,14 +252,14 @@ export function server(o: Options = {}) {
     }
     if (!["GET", "HEAD"].includes(r.method)) {
       const expected =
-        (o.secret || external ? "https://" : "http://") + r.headers.host;
+        (o.secret || publicTLS ? "https://" : "http://") + r.headers.host;
       if (
         r.headers.origin !== expected ||
         r.headers["sec-fetch-site"] === "cross-site"
       )
         throw denied();
     }
-    const cookie = external
+    const cookie = publicTLS
       ? /(?:^|; *)__Host-hg_view=([a-f0-9]{48})(?:;|$)/
       : /(?:^|; *)hg_view=([a-f0-9]{48})(?:;|$)/;
     let sid = cookie.exec(r.headers.cookie || "")?.[1] || "";
@@ -276,10 +280,10 @@ export function server(o: Options = {}) {
       access.set(sid, { identity, end: Date.now() + 86400000 });
       reply.header(
         "Set-Cookie",
-        (external ? "__Host-hg_view=" : "hg_view=") +
+        (publicTLS ? "__Host-hg_view=" : "hg_view=") +
           sid +
           "; HttpOnly; Path=/; SameSite=Strict" +
-          (o.secret || external ? "; Secure" : ""),
+          (o.secret || publicTLS ? "; Secure" : ""),
       );
     } else current.end = Date.now() + 86400000;
     owners.set(r, identity + ":" + sid);
