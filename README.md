@@ -1,0 +1,96 @@
+# 红果短剧桌面网页版
+
+面向桌面浏览器的短剧播放器。后端负责目录、播放会话、媒体读取和缓存。浏览器优先原生播放，缺少可用的 HEVC 原生解码能力时使用 hevc.js。服务端无需安装 FFmpeg。观看进度、收藏和搜索历史保存在当前浏览器的 IndexedDB。
+
+**当前版本为 `v1.2.0-rc.15.1`，用于隔离验证。** 真实冷启动、部分浏览器与音画同步、目标服务器容量仍待验收。默认模式仅监听服务器回环地址，不提供用户认证。不要把该端口直接暴露到公网。
+
+## 从 GitHub 部署
+
+需要 Git、Docker Engine、Docker Compose v2.24.4 或更新版本和可用的 BuildKit。首次构建需要从镜像仓库和 npm 获取依赖。单机部署无需在宿主机安装 Node.js。建议在专用目录和独立 Docker 主机上操作。
+
+~~~bash
+git clone --branch v1.2.0-rc.15.1 --depth 1 https://github.com/bitwaters/hongguo-play.git
+cd hongguo-play
+git describe --tags --exact-match
+umask 077
+test -e .env || cp .env.example .env
+docker compose config --quiet
+docker compose build app
+docker compose up -d --no-build --wait --wait-timeout 120
+docker compose ps
+curl -fsS http://127.0.0.1:3100/health
+~~~
+
+预期服务状态为 `healthy`，健康接口返回 `{"ready":true}`。健康检查验证应用和静态资源。读取真实目录和播放还依赖部署环境的网络与片源可用性。
+
+在服务器本机访问 [首页](http://127.0.0.1:3100/)。从另一台电脑测试时，可通过已有 SSH 账号建立本地转发。将下方 `user@server` 替换为实际登录目标，并保持连接。
+
+~~~bash
+ssh -N -L 13100:127.0.0.1:3100 user@server
+~~~
+
+在电脑上打开 [转发后的首页](http://127.0.0.1:13100/)。浏览器按站点来源区分历史记录，变更协议、主机或端口后会进入不同的存储空间。
+
+## 配置与数据
+
+从 [环境变量模板](.env.example) 创建本机 `.env`。环境中导出的同名变量优先于该文件。以下为此版本模板的取值。
+
+| 变量 | 值 | 用途 |
+| --- | --- | --- |
+| `VERSION` | `1.2.0-rc.15.1` | 镜像标签，不含 Git 标签前缀 v。未设置时 Compose 回落到 1.2.0 |
+| `PORT` | 3100 | 仅映射到 127.0.0.1。修改后相应调整访问地址与 SSH 转发 |
+| `PLAYBACK_SOURCE` | kid | 播放信息适配器。旧版兼容选项为 rc11 |
+| `CACHE_MIB`、`CACHE_HOURS` | 4096、72 | 服务端缓存上限与保留时间 |
+| `MIN_FREE_MIB` | 256 | 磁盘预留量。空间不足时先检查卷和 Docker 存储 |
+| `PLAY_LIMIT`、`DOWNLOAD_LIMIT` | 1、3 | 同时播放的会话数和服务端下载并发上限 |
+| `API_RPM`、`MEDIA_RPM`、`STATE_RPM` | 180、1200、180 | 每分钟业务、媒体和状态请求预算 |
+| `LOG_LEVEL` | info | 可选 warn 或 silent。排查问题时先核对容器状态和告警 |
+
+容器以 node 用户、只读根文件系统运行。命名卷 `media` 挂载到 `/data`，包含设备状态与媒体缓存。生产凭据、TLS 私钥、设备状态、访问记录和媒体文件不得提交至 Git。将证书与用户目录放在代码目录之外，限制宿主机上的读取权限。请勿向公开 issue 粘贴原始日志、访问地址或请求头。
+
+## 更新、回退与停止
+
+首次部署固定 Git 标签，检出后处于分离 HEAD 状态。升级前记下当前提交、镜像 ID、配置和卷名。保留原镜像，避免不同源码复用同一标签。更新时获取目标版本，并用对应的版本号设置 `.env` 中的 `VERSION`。下方以重新核验此版本为例。
+
+~~~bash
+git status --short
+git fetch --tags origin
+git switch --detach v1.2.0-rc.15.1
+export VERSION=1.2.0-rc.15.1
+docker compose config --quiet
+docker compose build app
+docker compose up -d --no-build --wait --wait-timeout 120
+docker compose ps
+~~~
+
+升级时将 Git 标签与镜像版本同时替换为目标值。使用同一 Compose 工程名和持久卷。回退时检出旧标签、恢复旧配置，显式指定旧 `VERSION`，核对旧镜像 ID，再执行 `docker compose up -d --no-build --force-recreate --wait`。单独拉取代码不会更新运行中的容器。
+
+- 查看近期日志可执行 `docker compose logs --since 10m app`。
+- 临时停止可执行 `docker compose stop`，保留容器和持久卷。
+- 不要使用 `docker compose down -v` 进行升级或回退，该命令会移除本项目的命名卷。
+
+## 可选 HTTPS 网关
+
+仅在目标环境已核定多人容量、网络访问范围与授权方式后启用 [网关配置](compose.gateway.yaml)。启用时应用不再单独映射宿主端口。网关需要可校验的证书、独立用户口令和内部访问密钥。默认网关地址为 `127.0.0.1:3443`。
+
+1. 使用 Node.js 24 执行 [访问管理工具](ops/access.mjs)。为新部署设置私有的绝对路径 `ACCESS_DIR`，在终端中导出该变量，并在 Compose 的本机配置中使用同一个路径。首次执行 `node ops/access.mjs init`，已有目录不要重复初始化。
+2. 将匹配域名的证书链和私钥分别放入 `$ACCESS_DIR/tls/cert.pem` 与 `$ACCESS_DIR/tls/key.pem`。保持凭据根目录仅所有者可进入，确保容器内 node 用户有权读取挂载文件。
+3. 在受保护终端执行 `node ops/access.mjs grant 用户代号`。工具只显示一次随机口令。使用 `rotate` 更换口令，使用 `revoke` 撤销单个用户。避免把输出写入日志。
+4. 在 `.env` 中按实际测得的容量设置 `VERIFIED_LIMIT` 和 `PLAY_LIMIT`，需要满足 `2 ≤ PLAY_LIMIT ≤ VERIFIED_LIMIT`。确认 `HTTPS_BIND` 和 `HTTPS_PORT`，保持回环地址直至准备好安全入口。
+5. 先构建相同版本的应用镜像。网关部署、检查、停止和回退均需同时指定两份 Compose 文件。
+
+~~~bash
+docker compose -f compose.yaml -f compose.gateway.yaml config --quiet
+docker compose -f compose.yaml -f compose.gateway.yaml up -d --no-build --wait
+docker compose -f compose.yaml -f compose.gateway.yaml ps
+~~~
+
+## 源码与许可
+
+本仓库提供部署所需源码。开发机可以使用 Node.js 24.22.3 运行 `npm ci`、`npm run check`、`npm run build`。此版本不含内部测试集、样本媒体、运行数据或离线镜像，package.json 中的测试命令需要另行准备测试文件。
+
+请仅在获授权的环境中使用，遵守内容、服务和访问权限限制。仓库不授予第三方内容的分发权。各模块沿用各自许可，分发组合程序或镜像前需核对适用条款并提供所需的相应源码。
+
+- [原参考项目](https://github.com/sunnysky123/hongguo-web) 的相关代码采用 [MIT](packages/source/LICENSE)。
+- [kid 模块来源与改动说明](packages/source/kid/NOTICE.md)、[GPL-3.0-only](packages/source/kid/LICENSE) 和 [组件原声明](packages/source/kid/sign/NOTICE.md)。
+- 浏览器播放器包含 [hevc.js MIT 声明](packages/player/vendor/hevcjs.LICENSE) 和 [MP4Box.js BSD 3 条款](packages/player/vendor/MP4Box.LICENSE)。

@@ -1,0 +1,24 @@
+services:
+  app:
+    ports: !reset []
+    environment:
+      GATEWAY_FILE: /run/bridge/key
+      VERIFIED_LIMIT: ${VERIFIED_LIMIT:?必须填写核定上限}
+    volumes:
+      - ${ACCESS_DIR:-./.data/access}/bridge:/run/bridge:ro
+  gateway:
+    image: hongguo-desktop:${VERSION:-1.2.0}
+    depends_on:
+      app:
+        condition: service_healthy
+    init: true
+    command: ["node","ops/gateway.mjs"]
+    restart: unless-stopped
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    ports:
+      - "${HTTPS_BIND:-127.0.0.1}:${HTTPS_PORT:-3443}:3443"
+    volumes:
+      - ${ACCESS_DIR:-./.data/access}/bridge:/run/bridge:ro
+      - ${ACCESS_DIR:-./.data/access}/tls:/run/tls:ro

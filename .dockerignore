@@ -1,0 +1,13 @@
+**
+!package.json
+!package-lock.json
+!tsconfig.json
+!packages/**
+!apps/**
+!ops/player.mjs
+!ops/gateway.mjs
+!ops/access.mjs
+**/dist
+**/*.log
+**/.env
+**/node_modules

@@ -1,0 +1,33 @@
+name: hongguo-desktop
+services:
+  app:
+    image: hongguo-desktop:${VERSION:-1.2.0}
+    build: .
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes: [media:/data]
+    ports:
+      - "127.0.0.1:${PORT:-3100}:3100"
+    environment:
+      PLAYBACK_SOURCE: ${PLAYBACK_SOURCE:-kid}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      CACHE_MIB: ${CACHE_MIB:-4096}
+      CACHE_HOURS: ${CACHE_HOURS:-72}
+      MIN_FREE_MIB: ${MIN_FREE_MIB:-256}
+      DOWNLOAD_LIMIT: ${DOWNLOAD_LIMIT:-3}
+      PLAY_LIMIT: ${PLAY_LIMIT:-1}
+      MEDIA_RPM: ${MEDIA_RPM:-1200}
+      API_RPM: ${API_RPM:-180}
+      STATE_RPM: ${STATE_RPM:-180}
+    healthcheck:
+      test: ["CMD","node","-e","fetch('http://127.0.0.1:3100/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+volumes:
+  media:

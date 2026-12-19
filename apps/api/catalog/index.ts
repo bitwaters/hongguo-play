@@ -1,0 +1,270 @@
+import { kidTracks } from "./kid.ts";
+import { createRequire } from "node:module";
+import { randomUUID } from "node:crypto";
+import type {
+  Catalog,
+  Details,
+  Track,
+  Show,
+  Episode,
+} from "../../../packages/contracts/index.ts";
+import { bad, Fault, hash, Memo, unavailable } from "../common.ts";
+export type Input = Record<string, string>;
+export type Media = {
+  track: Track;
+  url: string;
+  encrypt?: boolean;
+  spadeA?: string;
+  localPath?: string;
+  cachedOnly?: boolean;
+};
+export interface Source {
+  list(q: Input): Promise<Catalog>;
+  detail(id: string): Promise<Details>;
+  resolve(id: string, ep: Episode): Promise<Media[]>;
+  canPrewarm?(): boolean;
+  image(key: string): Promise<{ type: string; data: Buffer }>;
+  invalidate?(id: string, media?: Media): void;
+}
+const require = createRequire(import.meta.url);
+const filters = {
+  theme: [
+    "都市",
+    "剧情",
+    "古代",
+    "反转",
+    "重生",
+    "穿越",
+    "奇幻",
+    "职场",
+    "豪门",
+    "校园",
+    "逆袭",
+    "科幻",
+  ],
+  sort: ["最高热度", "最新上架", "最高收藏"],
+  status: ["完结", "连载中"],
+};
+export function production(
+  provider = process.env.PLAYBACK_SOURCE || "kid",
+): Source {
+  if (!["kid", "rc11"].includes(provider))
+    throw Error("invalid PLAYBACK_SOURCE");
+  const client = require("../../../packages/source/service/client.js"),
+    upstream = require("../../../packages/source/service/app-source.js"),
+    guard = require("../../../packages/source/service/upstream-guard.js");
+  const listings = new Memo<Catalog>(),
+    details = new Memo<Details>(),
+    sources = new Memo<Media[]>();
+  const covers = new Map<string, string>(),
+    pictures = new Memo<{ type: string; data: Buffer }>();
+  function cover(raw: unknown) {
+    if (typeof raw !== "string" || !URL.canParse(raw)) return "";
+    const url = new URL(raw);
+    if (
+      !["http:", "https:"].includes(url.protocol) ||
+      url.username ||
+      url.password ||
+      url.port ||
+      !/(^|\.)(fqnovelpic\.com|byteimg\.com|ibytedtos\.com|pstatp\.com|zlinkk\.com|fqnovel\.com|fanqiesdk\.com)$/.test(
+        url.hostname,
+      )
+    )
+      return "";
+    url.protocol = "https:";
+    const key = hash(url.href);
+    if (covers.size > 6000) covers.delete(covers.keys().next().value!);
+    covers.set(key, url.href);
+    return "/api/v1/images/" + key;
+  }
+  const text = (v: unknown) =>
+    typeof v === "string" ? v.replace(/<[^>]*>/g, "").trim() : "";
+  function show(v: any): Show {
+    const tags = [v.tags, v.category]
+      .flat(2)
+      .flatMap((t) => text(t?.name || t).split(/\s*[、/|,，]\s*/))
+      .filter(Boolean);
+    return {
+      id: String(v.series_id),
+      title: text(v.title),
+      intro: text(v.abstract),
+      count: Number(v.episode_cnt) || null,
+      plays: Number(v.play_cnt) || 0,
+      status: text(v.status),
+      tags: [...new Set(tags)].slice(0, 6),
+      actors: (v.celebrities || [])
+        .map((x: any) => text(x.name || x))
+        .filter(Boolean)
+        .slice(0, 5),
+      cover: cover(v.cover),
+      hero: cover(v.horiz_cover),
+    };
+  }
+  return {
+    list(q) {
+      const skip = Number(q.cursor || 0),
+        limit = Number(q.limit || 21);
+      if (
+        !Number.isInteger(skip) ||
+        skip < 0 ||
+        skip > 1000 ||
+        !Number.isInteger(limit) ||
+        limit < 1 ||
+        limit > 40 ||
+        q.q?.length > 60
+      )
+        throw bad();
+      const genre = q.genre || "short_play";
+      if (
+        !Object.hasOwn(client.GENRES, genre) ||
+        (q.board && !Object.hasOwn(client.RANK_BOARDS, q.board))
+      )
+        throw bad();
+      return listings.get(JSON.stringify(q), 120000, async () => {
+        const pg = q.q
+          ? await client.searchPage(q.q.trim(), limit, skip)
+          : q.board
+            ? await client.rankPage(q.board, limit, skip)
+            : await client.browsePage(
+                genre,
+                {
+                  sort: q.sort || "最高热度",
+                  theme: q.theme || "",
+                  status: q.status || "",
+                  limit,
+                },
+                [],
+                skip,
+              );
+        return {
+          items: pg.items.map(show),
+          next: pg.hasMore && pg.nextSkip > skip ? pg.nextSkip : null,
+          filters:
+            q.board || q.q ? { theme: [], sort: [], status: [] } : filters,
+        };
+      });
+    },
+    detail(id) {
+      if (!/^\d{5,22}$/.test(id)) throw bad();
+      return details.get(id, 120000, async () => {
+        const { meta, episodes } = await client.getEpisodes(id);
+        const eps = episodes.map((e: any) => ({
+          id: e.vid,
+          index: e.index,
+          title: e.title,
+          duration: e.duration > 0 ? Math.round(e.duration * 1000) : null,
+          available: /^[\w-]{3,80}$/.test(e.vid),
+        }));
+        return { meta: show(meta), episodes: eps };
+      });
+    },
+    canPrewarm() {
+      const state = guard.state();
+      return !state.consecutive && !state.limitMs && !state.probing;
+    },
+    resolve(id, ep) {
+      return sources.get(ep.id, 300000, async () => {
+        const rows =
+          provider === "kid"
+            ? await kidTracks(ep.id)
+            : await upstream
+                .fetch(ep.id, "best", { all: true })
+                .catch((e: any) => {
+                  const remaining = Math.max(
+                    0,
+                    guard.state().openUntil - Date.now(),
+                  );
+                  if (e.code === "PLAYBACK_CIRCUIT_OPEN")
+                    throw new Fault(
+                      503,
+                      "SOURCE_COOLDOWN",
+                      "片源暂不可用",
+                      e.retryAfterMs || remaining || 1000,
+                    );
+                  if (e.status === 429)
+                    throw new Fault(
+                      429,
+                      "SOURCE_LIMIT",
+                      "片源请求过多，请稍后重试",
+                      e.retryAfterMs || guard.state().limitMs || 60000,
+                    );
+                  if (e.status === 403 || e.code === "BUSINESS_REJECTED")
+                    throw new Fault(403, "SOURCE_DENIED", "该集目前无法访问");
+                  if (e.code === "PLAYBACK_EMPTY_RESPONSE")
+                    throw new Fault(
+                      502,
+                      "SOURCE_EMPTY",
+                      "片源没有返回可用数据",
+                      e.retryAfterMs || remaining || undefined,
+                    );
+                  if (e.code === upstream.ERR_BVC2_ONLY)
+                    throw new Fault(415, "UNSUPPORTED", "片源暂不兼容");
+                  throw e;
+                });
+        if (!Array.isArray(rows))
+          throw new Fault(415, "UNSUPPORTED", "当前片源没有可用轨道");
+        return rows.map((r: any) => {
+          const codec: Track["codec"] = /^(h264|avc1?)$/i.test(r.codec)
+            ? "h264"
+            : "hevc";
+          const trackId = hash(
+            [codec, r.width, r.height, r.definition].join("-"),
+          ).slice(0, 16);
+          const key = r.resource || randomUUID();
+          const track = {
+            trackId,
+            codec,
+            audioCodec: r.audioCodec || null,
+            duration: ep.duration,
+            width: r.width,
+            height: r.height,
+            bytes: r.size || null,
+            resourceVersion: hash([id, ep.id, key, r.size].join("-")),
+            bitrate:
+              r.bitrate ||
+              (ep.duration && r.size
+                ? Math.round((8000 * r.size) / ep.duration)
+                : null),
+          };
+          return { track, url: r.url, encrypt: r.encrypt, spadeA: r.spadeA };
+        });
+      });
+    },
+    invalidate(ep, media) {
+      const entry = sources.entries.get(ep);
+      if (!media || !entry) return void sources.entries.delete(ep);
+      void entry.value.then(
+        (rows) => {
+          if (sources.entries.get(ep) === entry && rows.includes(media))
+            sources.entries.delete(ep);
+        },
+        () => {},
+      );
+    },
+    async image(key) {
+      const url = covers.get(key);
+      if (!url) throw unavailable();
+      return pictures.get(key, 300000, async () => {
+        const r = await fetch(url, {
+          signal: AbortSignal.timeout(10000),
+          redirect: "error",
+        });
+        const type = r.headers.get("content-type")?.split(";")[0] || "";
+        if (!r.ok || !r.body || !/^image\/(jpeg|webp|png|avif)$/.test(type)) {
+          await r.body?.cancel();
+          throw unavailable();
+        }
+        const parts: Uint8Array[] = [];
+        let n = 0;
+        for await (const part of r.body as any) {
+          n += part.length;
+          if (n > 4194304) throw unavailable();
+          parts.push(part);
+        }
+        if (pictures.entries.size > 80)
+          pictures.entries.delete(pictures.entries.keys().next().value!);
+        return { type, data: Buffer.concat(parts) };
+      });
+    },
+  };
+}

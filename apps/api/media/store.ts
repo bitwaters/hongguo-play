@@ -1,0 +1,583 @@
+import { download, retryDelay } from "./transport.ts";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import { open } from "node:fs/promises";
+import path from "node:path";
+import { createRequire } from "node:module";
+import type { Media } from "../catalog/index.ts";
+import { Fault, hash, number, issue } from "../common.ts";
+const require = createRequire(import.meta.url);
+const { produce } = require("../../../packages/source/service/progressive.js");
+const offline = require("../../../packages/source/service/offline.js");
+const mp4 = require("../../../packages/source/core/mp4.js");
+export type Reader = {
+  file: string;
+  size: number;
+  finished: boolean;
+  available: number;
+  wait: (position: number, signal: AbortSignal) => Promise<void>;
+};
+const MiB = 1048576;
+function validate(file: string) {
+  const f = fs.openSync(file, "r");
+  try {
+    const size = fs.fstatSync(f).size;
+    const reader = new mp4.FileHeadReader(f);
+    const moov = mp4.findMoov(reader, size);
+    if (!moov || moov.size > 16 * MiB || moov.start + moov.size > size)
+      throw Error("invalid index");
+    let pos = 0,
+      body = false;
+    for (let i = 0; pos < size && i < 5000; i++) {
+      const h = reader(pos, Math.min(size - pos, 16));
+      if (h.length < 8) throw Error("short header");
+      let len = h.readUInt32BE(0);
+      if (len === 1) len = Number(h.readBigUInt64BE(8));
+      else if (!len) len = size - pos;
+      if (len < 8 || len > size - pos) throw Error("bad size");
+      body ||= h.toString("latin1", 4, 8) === "mdat" && len > 8;
+      pos += len;
+    }
+    if (!body || pos !== size) throw Error("bad media");
+    return size;
+  } finally {
+    fs.closeSync(f);
+  }
+}
+const indexBytes = 4096;
+function digest(file: string) {
+  const sha = createHash("sha256"),
+    fd = fs.openSync(file, "r"),
+    buffer = Buffer.allocUnsafe(256 * 1024);
+  try {
+    let n;
+    while ((n = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0)
+      sha.update(buffer.subarray(0, n));
+    return sha.digest("hex");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+const cacheKey = (show: string, ep: string, m: Media) =>
+  hash([show, ep, m.track.trackId, m.track.resourceVersion].join(":"));
+function publishIndex(file: string, show: string, ep: string, m: Media) {
+  const tmp = file + ".index.part";
+  try {
+    const value = JSON.stringify({
+      schema: 1,
+      series: hash(show),
+      episode: hash(ep),
+      track: m.track,
+      encrypted: !!m.encrypt,
+      sum: digest(file),
+    });
+    if (Buffer.byteLength(value) > indexBytes) throw Error("invalid index");
+    fs.writeFileSync(tmp, value, { flag: "wx", mode: 0o600 });
+    fs.renameSync(tmp, file + ".json");
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+const completed = (file: string, size: number): Reader => ({
+  file,
+  size,
+  available: size,
+  finished: true,
+  async wait() {},
+});
+export type Job = {
+  key: string;
+  show: string;
+  ep: string;
+  request: string;
+  retryBudget: { used: number };
+  queued: number;
+  started?: number;
+  first?: number;
+  lastByte?: number;
+  canResume?: boolean;
+  adoptionFloor?: number;
+  finished?: number;
+  media: Media;
+  dest: string;
+  warm: number;
+  watchers: number;
+  handles: number;
+  reserved: number;
+  received: number;
+  abort: AbortController;
+  ready: PromiseWithResolvers<Reader>;
+  done: boolean;
+  cacheHit: boolean;
+  delivery: "pending" | "full" | "progressive";
+  timer?: NodeJS.Timeout;
+  reader?: Reader;
+  failure?: unknown;
+  running: boolean;
+};
+export type Open = (m: Media, options: RequestInit) => Promise<Response>;
+export class Store {
+  onFailure?: (j: Job) => void;
+  onEvent?: (data: Record<string, unknown>) => void;
+  root: string;
+  openSource?: Open;
+  // The resolved Media object lives only for the source memo lifetime. Keep
+  // its server-directed wait across viewers without retaining signed URLs.
+  private pauses = new WeakMap<Media, { until: number; status: number }>();
+  jobs = new Map<string, Job>();
+  queue: Job[] = [];
+  limit = number("DOWNLOAD_LIMIT", 3);
+  cap = number("CACHE_MIB", 4096) * MiB;
+  reserve = number("MIN_FREE_MIB", 256, 0) * MiB;
+  ttl = number("CACHE_HOURS", 72) * 3600000;
+  grace = number("GRACE_MS", 10000, 0);
+  counters = {
+    hit: 0,
+    merged: 0,
+    started: 0,
+    bytes: 0,
+    failed: 0,
+    cancelled: 0,
+    downstream: 0,
+    afterExit: 0,
+    warmBytes: 0,
+  };
+  constructor(root: string, openSource?: Open) {
+    this.root = path.resolve(root, "media");
+    this.openSource = openSource;
+    fs.mkdirSync(this.root, { recursive: true, mode: 0o700 });
+    for (const name of fs.readdirSync(this.root))
+      if (/^[a-f0-9]{64}\.mp4\.[\w.-]+\.part$/.test(name))
+        fs.unlinkSync(path.join(this.root, name));
+    for (const name of fs.readdirSync(this.root))
+      if (
+        /^[a-f0-9]{64}\.mp4\.json$/.test(name) &&
+        !fs.existsSync(path.join(this.root, name.slice(0, -5)))
+      )
+        fs.unlinkSync(path.join(this.root, name));
+    try {
+      this.makeRoom(0);
+    } catch (e) {
+      if (!(e instanceof Fault && e.status === 507)) throw e;
+    }
+  }
+  // During a transient outage only a previously validated, unexpired file can be used.
+  cached(show: string, ep: string): Media[] {
+    const result: { m: Media; time: number }[] = [];
+    for (const name of fs.readdirSync(this.root)) {
+      if (!/^[a-f0-9]{64}\.mp4\.json$/.test(name)) continue;
+      try {
+        const full = path.join(this.root, name),
+          info = JSON.parse(fs.readFileSync(full, "utf8"));
+        if (
+          info.schema !== 1 ||
+          info.series !== hash(show) ||
+          info.episode !== hash(ep)
+        )
+          continue;
+        const m = {
+          url: "",
+          track: info.track,
+          encrypt: info.encrypted,
+          cachedOnly: true,
+        };
+        if (cacheKey(show, ep, m) + ".mp4.json" !== name) continue;
+        const time = fs.statSync(full.slice(0, -5)).mtimeMs;
+        if (Date.now() - time < this.ttl) result.push({ m, time });
+      } catch {
+        /* incomplete or incompatible sidecar */
+      }
+    }
+    const seen = new Set<string>();
+    return result
+      .sort((a, b) => b.time - a.time)
+      .map((v) => v.m)
+      .filter((m) => !seen.has(m.track.trackId) && !!seen.add(m.track.trackId));
+  }
+  get load() {
+    return [...this.jobs.values()].filter((j) => j.running);
+  }
+  makeRoom(add: number, except?: Job) {
+    const stat = fs.statfsSync(this.root);
+    let free = stat.bavail * stat.bsize,
+      used = 0;
+    const files = fs
+      .readdirSync(this.root)
+      .filter((f) => /^[a-f0-9]{64}\.mp4$/.test(f))
+      .map((n) => {
+        const file = path.join(this.root, n),
+          s = fs.statSync(file),
+          size =
+            s.size +
+            (fs.statSync(file + ".json", { throwIfNoEntry: false })?.size || 0);
+        used += size;
+        return { file, mtime: s.mtimeMs, size, key: n.slice(0, 64) };
+      })
+      .sort((a, b) => a.mtime - b.mtime);
+    const active = this.load;
+    const needed =
+      active.reduce((n, j) => n + (j === except ? add : j.reserved), 0) +
+      (except ? 0 : add);
+    const written = active.reduce((n, j) => n + j.received, 0);
+    const full = () =>
+      used + needed > this.cap ||
+      free < Math.max(0, needed - written) + this.reserve;
+    if (full())
+      for (const j of active)
+        if (j !== except && !j.watchers && !j.handles) j.abort.abort();
+    for (const f of files) {
+      if (!full() && Date.now() - f.mtime < this.ttl) break;
+      if (this.jobs.has(f.key)) continue;
+      fs.unlinkSync(f.file);
+      fs.rmSync(f.file + ".json", { force: true });
+      used -= f.size;
+      free += f.size;
+    }
+    if (full()) throw new Fault(507, "NO_SPACE", "缓存空间不足");
+  }
+  attach(
+    show: string,
+    ep: string,
+    media: Media,
+    warm = false,
+    request = "",
+    priorRetries = 0,
+  ) {
+    const { track } = media;
+    const key = cacheKey(show, ep, media);
+    const hit = this.jobs.get(key);
+    if (hit) {
+      if (hit.abort.signal.aborted || hit.failure)
+        throw new Fault(503, "RELEASING", "资源正在释放", 1000);
+      clearTimeout(hit.timer);
+      hit.timer = undefined;
+      if (warm) hit.warm++;
+      else {
+        // A prewarm can be just about to time out. If its prefix cannot be
+        // safely resumed, confirm new published bytes before serving it. Never
+        // stall an existing viewer or restart the upstream stall timer.
+        if (
+          !hit.watchers &&
+          hit.warm &&
+          !hit.done &&
+          hit.lastByte != null &&
+          hit.reader
+        ) {
+          const idleMs = Math.round(performance.now() - hit.lastByte);
+          const defer =
+            !hit.canResume &&
+            idleMs >= 5000 &&
+            hit.reader.available < hit.reader.size;
+          if (defer) hit.adoptionFloor = hit.reader.available;
+          this.onEvent?.({
+            event: "prewarm_adopt",
+            request: hit.request,
+            idleMs,
+            remainingStallMs: Math.max(0, 15000 - idleMs),
+            resumable: !!hit.canResume,
+            defer,
+          });
+        }
+        hit.watchers++;
+      }
+      this.counters.merged++;
+      return hit;
+    }
+    const dest = path.join(this.root, key + ".mp4");
+    const j: Job = {
+      media,
+      key,
+      show,
+      ep,
+      request,
+      retryBudget: { used: priorRetries },
+      queued: performance.now(),
+      dest,
+      watchers: warm ? 0 : 1,
+      warm: warm ? 1 : 0,
+      handles: 0,
+      reserved: 0,
+      received: 0,
+      abort: new AbortController(),
+      ready: Promise.withResolvers<Reader>(),
+      cacheHit: false,
+      done: false,
+      delivery: "pending",
+      running: false,
+    };
+    j.ready.promise.catch(() => {});
+    if (fs.existsSync(dest)) {
+      try {
+        const size = validate(dest);
+        if (!media.encrypt && track.bytes && size !== track.bytes)
+          throw Error("bad cache");
+        if (fs.existsSync(dest + ".json")) {
+          const index = JSON.parse(fs.readFileSync(dest + ".json", "utf8"));
+          if (index.schema !== 1 || index.sum !== digest(dest))
+            throw Error("cache checksum");
+        } else publishIndex(dest, show, ep, media);
+        fs.utimesSync(dest, new Date(), new Date());
+        j.cacheHit = j.done = true;
+        j.delivery = "progressive";
+        j.reader = completed(dest, size);
+        j.ready.resolve(j.reader);
+        this.counters.hit++;
+        this.jobs.set(key, j);
+        return j;
+      } catch {
+        fs.rmSync(dest, { force: true });
+        fs.rmSync(dest + ".json", { force: true });
+      }
+    }
+    if (media.cachedOnly)
+      throw new Fault(503, "SOURCE_COOLDOWN", "缓存已失效，稍后重试", 30000);
+    if (this.load.length >= this.limit) {
+      if (warm) throw new Fault(429, "NO_SLOT", "暂无空闲下载名额");
+      this.load.find((x) => !x.watchers && !x.handles)?.abort.abort();
+    }
+    this.jobs.set(key, j);
+    this.queue.push(j);
+    this.pump();
+    return j;
+  }
+  pump() {
+    while (this.queue.length && this.load.length < this.limit) {
+      const j = this.queue.shift()!;
+      if (j.abort.signal.aborted) {
+        this.retire(j);
+        continue;
+      }
+      j.running = true;
+      void this.fill(j);
+    }
+  }
+  private async receive(m: Media, options: RequestInit, job: Job) {
+    const { request, retryBudget } = job;
+    const hold = this.pauses.get(m);
+    if (hold && hold.until > Date.now())
+      throw new Fault(
+        hold.status,
+        "MEDIA_WAIT",
+        "视频服务器暂不可用",
+        hold.until - Date.now(),
+      );
+    let response: Response;
+    try {
+      response = this.openSource
+        ? await this.openSource(m, options)
+        : await download(m.url, options.signal!, {
+            budget: retryBudget,
+            representation: (enabled) => {
+              job.canResume = enabled;
+            },
+            trace: (fields) =>
+              this.onEvent?.({ event: "media_request", request, ...fields }),
+            pause: (status, ms) =>
+              this.pauses.set(m, { status, until: Date.now() + ms }),
+          });
+    } catch (e) {
+      if (e instanceof Fault || options.signal?.aborted) throw e;
+      throw new Fault(502, "MEDIA_NETWORK", "视频连接中断，请重试");
+    }
+    const status = response.status;
+    if (
+      status === 200 &&
+      response.body &&
+      response.headers.get("content-length") !== "0"
+    )
+      return response;
+    await response.body?.cancel().catch(() => {});
+    if (status === 401 || status === 403)
+      throw new Fault(424, "MEDIA_DENIED", "视频服务器拒绝访问本集");
+    if (status === 404 || status === 410)
+      throw new Fault(410, "MEDIA_EXPIRED", "视频地址已失效");
+    const hint = response.headers.get("retry-after")?.trim();
+    if (status === 429 || (status === 503 && hint)) {
+      const now = Date.now();
+      const delay = retryDelay(hint || null, now);
+      this.pauses.set(m, { status, until: now + delay });
+      throw new Fault(status, "MEDIA_WAIT", "视频服务器暂不可用", delay);
+    }
+    throw new Fault(502, "MEDIA_HTTP", "视频服务器未返回可用内容");
+  }
+  async fill(j: Job) {
+    const multiplier = j.media.encrypt ? 3 : 1;
+    const signal = AbortSignal.any([
+      j.abort.signal,
+      AbortSignal.timeout(120000),
+    ]);
+    const reserve = (amount: number) => {
+      this.makeRoom(amount * multiplier + indexBytes, j);
+      j.reserved = amount * multiplier + indexBytes;
+    };
+    try {
+      j.started = performance.now();
+      this.counters.started++;
+      const dest = await produce(
+        j.media,
+        { out: j.dest, play: j.dest },
+        (g: Reader) => {
+          j.delivery = "progressive";
+          j.reader = g;
+          j.ready.resolve(g);
+        },
+        async (raw: string) => {
+          j.delivery = "full";
+          const tmp = raw + ".play.part";
+          try {
+            await offline(j.media.spadeA, raw, raw);
+            if (!mp4.stripEncryption(raw, tmp)) throw Error("Invalid layout");
+            validate(tmp);
+            signal.throwIfAborted();
+            fs.renameSync(tmp, j.dest);
+            return j.dest;
+          } finally {
+            fs.rmSync(tmp, { force: true });
+          }
+        },
+        {
+          open: (m: Media, opts: RequestInit) => this.receive(m, opts, j),
+          signal,
+          validate,
+          start: (n: number) => {
+            reserve(n || MiB);
+            if (!n) j.delivery = "full";
+          },
+          account: (n: number, delta: number) => {
+            if (n * multiplier + indexBytes > j.reserved)
+              reserve(Math.ceil(n / MiB) * MiB);
+            j.lastByte = performance.now();
+            j.first ??= j.lastByte;
+            if (!j.watchers) {
+              if (j.warm) this.counters.warmBytes += delta;
+              else this.counters.afterExit += delta;
+            }
+            j.received = n;
+            this.counters.bytes += delta;
+          },
+        },
+      );
+      try {
+        publishIndex(dest, j.show, j.ep, j.media);
+      } catch (e) {
+        fs.rmSync(dest, { force: true });
+        throw e;
+      }
+      if (!j.reader) {
+        j.delivery = "full";
+        j.reader = completed(dest, fs.statSync(dest).size);
+        j.ready.resolve(j.reader);
+      }
+    } catch (e) {
+      j.failure =
+        (e as any)?.code === "MEDIA_CHANGED"
+          ? new Fault(410, "MEDIA_CHANGED", "视频版本已变化")
+          : e;
+      j.ready.reject(j.failure);
+      this.onFailure?.(j);
+      if (j.abort.signal.aborted) this.counters.cancelled++;
+      else this.counters.failed++;
+    } finally {
+      j.finished = performance.now();
+      this.onEvent?.({
+        event: "source",
+        request: j.request,
+        queueMs: Math.round(j.started! - j.queued),
+        firstByteMs: j.first ? Math.round(j.first - j.queued) : null,
+        elapsedMs: Math.round(j.finished - j.queued),
+        bytes: j.received,
+        delivery: j.delivery,
+        errorCode:
+          j.failure && !j.abort.signal.aborted
+            ? issue(j.failure).code
+            : undefined,
+        retryAfterMs: j.failure instanceof Fault ? j.failure.delay : undefined,
+        result: j.abort.signal.aborted
+          ? "cancelled"
+          : j.failure
+            ? "failed"
+            : "complete",
+      });
+      j.done = true;
+      j.running = false;
+      this.retire(j);
+      this.pump();
+    }
+  }
+  detach(j: Job, warm = false) {
+    if (warm) j.warm--;
+    else j.watchers--;
+    if (j.watchers + j.warm) return;
+    if (!j.done) {
+      if (warm || !j.running || !this.grace) j.abort.abort();
+      else j.timer = setTimeout(() => j.abort.abort(), this.grace).unref();
+    }
+    this.retire(j);
+  }
+  retire(j: Job) {
+    if (j.handles || j.running || j.watchers || j.warm) return;
+    clearTimeout(j.timer);
+    if (this.jobs.get(j.key) === j) this.jobs.delete(j.key);
+  }
+  async waitReadable(
+    job: Job,
+    reader: Reader,
+    start: number,
+    signal: AbortSignal,
+  ) {
+    await reader.wait(Math.max(start, job.adoptionFloor ?? 0), signal);
+    signal.throwIfAborted();
+  }
+  async *read(
+    j: Job,
+    reader: Reader,
+    start: number,
+    end: number,
+    signal: AbortSignal,
+  ) {
+    j.handles++;
+    let file;
+    try {
+      if (j.adoptionFloor != null)
+        await this.waitReadable(j, reader, start, signal);
+      const name = reader.file;
+      try {
+        file = await open(name, "r");
+      } catch (e) {
+        if (name === reader.file) throw e;
+        file = await open(reader.file, "r");
+      }
+      for (let pos = start; pos <= end;) {
+        signal.throwIfAborted();
+        await reader.wait(pos, signal);
+        const n = Math.min(128 * 1024, end - pos + 1, reader.available - pos);
+        const { bytesRead, buffer } = await file.read(
+          Buffer.allocUnsafe(n),
+          0,
+          n,
+          pos,
+        );
+        signal.throwIfAborted();
+        if (!bytesRead) throw Error("incomplete media");
+        pos += bytesRead;
+        this.counters.downstream += bytesRead;
+        yield buffer.subarray(0, bytesRead);
+      }
+    } finally {
+      await file?.close();
+      j.handles--;
+      this.retire(j);
+    }
+  }
+}
+export function range(header: string | undefined, size: number) {
+  const m = /^bytes=(\d*)-(\d*)$/i.exec(header?.trim() || "");
+  if (!m || (!m[1] && !m[2])) return { status: 200, start: 0, end: size - 1 };
+  const start = m[1] ? +m[1] : Math.max(0, size - Number(m[2]));
+  const end = m[1] && m[2] ? Math.min(size - 1, +m[2]) : size - 1;
+  if (m[1] && m[2] && +m[1] > +m[2])
+    return { status: 200, start: 0, end: size - 1 };
+  if (start >= size || start > end)
+    throw new Fault(416, "RANGE_INVALID", "请求超出文件范围");
+  return { status: 206, start, end };
+}
