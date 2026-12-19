@@ -13,6 +13,7 @@ export type Input = Record<string, string>;
 export type Media = {
   track: Track;
   url: string;
+  backupUrl?: string;
   encrypt?: boolean;
   spadeA?: string;
   localPath?: string;
@@ -226,7 +227,13 @@ export function production(
                 ? Math.round((8000 * r.size) / ep.duration)
                 : null),
           };
-          return { track, url: r.url, encrypt: r.encrypt, spadeA: r.spadeA };
+          return {
+            track,
+            url: r.url,
+            backupUrl: r.backupUrl,
+            encrypt: r.encrypt,
+            spadeA: r.spadeA,
+          };
         });
       });
     },

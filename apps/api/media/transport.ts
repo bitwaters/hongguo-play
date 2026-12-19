@@ -81,6 +81,7 @@ const request: Request = (url, options) => {
 type Trace = (fields: Record<string, unknown>) => void;
 type Policy = {
   request?: Request;
+  backupUrl?: string;
   headersMs?: number;
   firstByteMs?: number;
   stallMs?: number;
@@ -146,8 +147,9 @@ export async function download(
   parent: AbortSignal,
   policy: Policy = {},
 ): Promise<Response> {
-  const initial = mediaTarget(url),
-    stop = new AbortController();
+  let initial = mediaTarget(url);
+  let firstRequest = true;
+  const stop = new AbortController();
   const signal = AbortSignal.any([parent, stop.signal]);
   const send = policy.request ?? request,
     trace = policy.trace ?? (() => {});
@@ -164,7 +166,7 @@ export async function download(
     await delay((policy.backoffMs ?? 1000) * retries, undefined, { signal });
     return true;
   }
-  async function chain(offset: number | null) {
+  async function chain(offset: number | null): Promise<Response> {
     let u = initial;
     const visited = new Set<string>();
     for (let hop = 0; hop <= 3; hop++) {
@@ -180,10 +182,10 @@ export async function download(
         headers.Range = "bytes=" + offset + "-";
         headers["If-Range"] = validator;
       }
-      const budget = new AbortController();
+      const deadline = new AbortController();
       const timeout = new Fault(504, "MEDIA_HEADERS_TIMEOUT", "媒体响应头超时");
       const timer = setTimeout(
-        () => budget.abort(timeout),
+        () => deadline.abort(timeout),
         policy.headersMs ?? 20000,
       );
       const start = performance.now();
@@ -194,21 +196,42 @@ export async function download(
         offset,
       };
       let r: Response;
+      const maySwitch = firstRequest;
+      firstRequest = false;
       try {
         r = await send(u.href, {
           method: "GET",
           headers,
           redirect: "manual",
           credentials: "omit",
-          signal: AbortSignal.any([signal, budget.signal]),
+          signal: AbortSignal.any([signal, deadline.signal]),
         });
       } catch (e) {
-        const f = problem(budget.signal.reason ?? e, signal, "open");
+        const f = problem(deadline.signal.reason ?? e, signal, "open");
         trace({
           ...fields,
           ms: Math.round(performance.now() - start),
           code: f instanceof Fault ? f.code : "CANCELLED",
         });
+        // Only the first connection can switch. A redirect, HTTP response or
+        // partial transfer binds the rest of this job to its original endpoint.
+        const err = e as { cause?: { code?: string }; code?: string } | null;
+        const cause = err?.cause?.code ?? err?.code;
+        if (
+          maySwitch &&
+          policy.backupUrl &&
+          !signal.aborted &&
+          !deadline.signal.aborted &&
+          f instanceof Fault &&
+          f.code === "MEDIA_CONNECT" &&
+          (cause === "ECONNRESET" || cause === "ECONNREFUSED")
+        ) {
+          const backup = mediaTarget(policy.backupUrl);
+          if (backup.href !== initial.href && (await retry("MEDIA_BACKUP"))) {
+            initial = backup;
+            return chain(null);
+          }
+        }
         throw f;
       } finally {
         clearTimeout(timer);

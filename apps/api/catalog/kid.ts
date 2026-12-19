@@ -15,6 +15,7 @@ type Tier = {
   size: number;
   bitrate: number;
   url: string;
+  backupUrl?: string;
   descriptor: string;
 };
 export function parseTracks(text: string, id: string) {
@@ -35,6 +36,18 @@ export function parseTracks(text: string, id: string) {
     } catch {
       return [];
     }
+    let backupUrl: string | undefined;
+    if (t.backupUrl) {
+      try {
+        const backup = policy.checkedUrl(
+          policy.cleanUrl(t.backupUrl),
+          policy.VOD_DOMAINS,
+        );
+        if (backup !== url) backupUrl = backup;
+      } catch {
+        // An invalid optional endpoint must not discard a usable track.
+      }
+    }
     return [
       {
         codec: t.codec,
@@ -45,6 +58,7 @@ export function parseTracks(text: string, id: string) {
         bitrate: Number.isFinite(t.bitrate) && t.bitrate > 0 ? t.bitrate : null,
         resource: hash(url),
         url,
+        backupUrl,
         encrypt: !!t.descriptor,
         spadeA: t.descriptor,
       },
