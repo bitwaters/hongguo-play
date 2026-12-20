@@ -14,7 +14,6 @@ services:
       - "127.0.0.1:${PORT:-3100}:3100"
     environment:
       PLAYBACK_SOURCE: ${PLAYBACK_SOURCE:-kid}
-      MEDIA_PREFER_V11: ${MEDIA_PREFER_V11:-0}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       CACHE_MIB: ${CACHE_MIB:-4096}
       CACHE_HOURS: ${CACHE_HOURS:-72}
