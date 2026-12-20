@@ -1,0 +1,6 @@
+# Optional overlay for an operator-controlled, authorized HTTPS CONNECT gateway.
+# Keep the public listener, catalog client and TLS settings unchanged.
+services:
+  app:
+    environment:
+      https_proxy: ${MEDIA_HTTPS_PROXY:?Provide an approved media gateway or omit this overlay}
