@@ -1,5 +1,5 @@
 import { negativeHEVC } from "./probe";
-import { DownshiftMonitor } from "./quality.ts";
+import { DownshiftMonitor, NextEpisodeWarmup } from "./quality.ts";
 import { ref, shallowRef, computed } from "vue";
 import type { Ref } from "vue";
 import type {
@@ -87,7 +87,7 @@ export function engine(
     seekSerial = 0;
   let warm = "",
     warmFor = "",
-    warmAttempted = false,
+    nextWarm = new NextEpisodeWarmup(),
     warmRev = 0;
   let task = new AbortController(),
     media = new AbortController(),
@@ -194,7 +194,7 @@ export function engine(
     warmRev++;
     if (warm) drop("prewarm/" + warm);
     warm = warmFor = "";
-    warmAttempted = false;
+    nextWarm.release();
   }
   async function prefetch() {
     const ep = adjacent(1),
@@ -218,12 +218,11 @@ export function engine(
       !document.hidden &&
       !(navigator as any).connection?.saveData;
     if (!allowed) {
-      if (warmAttempted) unWarm();
+      if (nextWarm.active) unWarm();
       return;
     }
-    if (warmAttempted) return;
+    if (!nextWarm.begin()) return;
     const key = ++warmRev;
-    warmAttempted = true;
     try {
       const r = await api<{ id?: string }>("prewarm", "POST", {
         sessionId: pb.sessionId,
@@ -789,7 +788,7 @@ export function engine(
     else {
       warm = "";
       warmFor = "";
-      warmAttempted = false;
+      nextWarm.release();
       warmRev++;
     }
     try {
@@ -922,7 +921,7 @@ export function engine(
     const ep = active.value;
     if (
       !ep ||
-      warmAttempted ||
+      nextWarm.active ||
       warm ||
       (navigator as any).connection?.saveData ||
       (Number.isFinite(v.duration) && v.duration - v.currentTime < 10)
@@ -984,6 +983,7 @@ export function engine(
     live = true;
     clearMedia();
     current = data;
+    nextWarm = new NextEpisodeWarmup();
     active.value = ep;
     presented.value = 0;
     mode.value = "";

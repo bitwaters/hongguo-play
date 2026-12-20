@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DownshiftMonitor } from "../apps/web/src/quality.ts";
+import {
+  DownshiftMonitor,
+  NextEpisodeWarmup,
+} from "../apps/web/src/quality.ts";
 import { choose, type Track } from "../packages/contracts/index.ts";
 
 const tracks: Track[] = [1080, 540, 720].map((width) => ({
@@ -68,4 +71,20 @@ test("a slow connection cannot cause an upgrade from the lowest track", () => {
   sample();
   sample();
   assert.deepEqual(sample(), { quality: undefined, slow: true });
+});
+
+test("a cancelled next-episode prewarm cannot restart on buffer recovery", () => {
+  const current = new NextEpisodeWarmup();
+  current.release();
+  assert.equal(current.begin(), true);
+  assert.equal(current.active, true);
+  assert.equal(current.begin(), false);
+  for (let i = 0; i < 9; i++) {
+    current.release();
+    assert.equal(current.active, false);
+    assert.equal(current.begin(), false);
+  }
+  const next = new NextEpisodeWarmup();
+  assert.equal(next.begin(), true);
+  assert.equal(next.active, true);
 });

@@ -38,3 +38,24 @@ export class DownshiftMonitor {
     };
   }
 }
+
+// A pause, seek or buffer underrun releases the speculative reader, but must
+// not grant a second download for the same next episode. A new episode gets
+// a new instance. Same-episode reconnects and quality changes share this one.
+export class NextEpisodeWarmup {
+  private state: "unused" | "active" | "spent" = "unused";
+
+  get active() {
+    return this.state === "active";
+  }
+
+  begin() {
+    if (this.state !== "unused") return false;
+    this.state = "active";
+    return true;
+  }
+
+  release() {
+    if (this.active) this.state = "spent";
+  }
+}
