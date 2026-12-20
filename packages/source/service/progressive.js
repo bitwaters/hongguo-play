@@ -210,6 +210,9 @@ async function produce(track, paths, notify, fallback, controls) {
     }
     return dest;
   } catch (error) {
+    // A reservation or temporary-file error can happen before iteration
+    // takes ownership of the response. Release the route even on that path.
+    await response.body.cancel().catch(() => {});
     growing?.fail(error);
     throw error;
   } finally {

@@ -22,6 +22,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 addresses([public,(None,None,None,None,(x,443))])
 
     async def asyncSetUp(self):
+        self.slow = False
         self.tmp = tempfile.TemporaryDirectory()
         self.path = Path(self.tmp.name)/"traffic.json"
         self.g = Gateway("sh","127.0.0.1",Traffic(self.path),self.dial)
@@ -40,7 +41,13 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         return await asyncio.open_connection("127.0.0.1",self.dest.sockets[0].getsockname()[1])
 
     async def origin(self,r,w):
-        if await r.read(1):
+        request = await r.read(1)
+        if request and self.slow:
+            for _ in range(8):
+                w.write(b"chunk")
+                await w.drain()
+                await asyncio.sleep(.06)
+        elif request:
             w.write(bytes(500000))
             await w.drain()
         w.close()
@@ -88,6 +95,33 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             pass
         w.close()
         self.assertEqual(self.g.opened,0)
+
+    async def test_download_outlasts_idle_window(self):
+        self.slow = True
+        self.g.idle_seconds = .25
+        r, w = await self.request()
+        await r.readuntil(b"\r\n\r\n")
+        w.write(b"x")
+        self.assertEqual(await asyncio.wait_for(r.read(), 3), b"chunk" * 8)
+        self.assertEqual((self.g.interrupted, self.g.active), (0, 0))
+        w.close()
+
+    async def test_idle_disconnect_and_total_deadline(self):
+        for reason in ("idle", "disconnect", "lifetime"):
+            self.g.idle_seconds = .09 if reason == "idle" else 5
+            self.g.lifetime_seconds = .09 if reason == "lifetime" else 5
+            r, w = await self.request()
+            await r.readuntil(b"\r\n\r\n")
+            before = self.g.interrupted
+            if reason == "disconnect":
+                w.close()
+                await w.wait_closed()
+                await asyncio.sleep(.05)
+            else:
+                self.assertEqual(await asyncio.wait_for(r.read(), 2), b"")
+                w.close()
+            self.assertEqual(self.g.active, 0)
+            self.assertEqual(self.g.interrupted - before, int(reason != "disconnect"))
 
     async def test_unlimited(self):
         for role, count in (("hk", 6), ("sh", 2)):

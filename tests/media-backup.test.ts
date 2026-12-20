@@ -154,10 +154,9 @@ test("a delayed proxy retry can replace a failed session without reserving a slo
     },
   };
   const store = {
-    attach: () => ({
-      media,
-      retryBudget: { used: 0 },
-      ready: Promise.withResolvers(),
+    attach: async () => ({
+      job: { media, retryBudget: { used: 0 }, ready: Promise.withResolvers() },
+      disposition: "new",
     }),
     detach: () => {
       detached++;

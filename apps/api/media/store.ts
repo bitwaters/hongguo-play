@@ -1,4 +1,5 @@
 import { setTimeout as wait } from "node:timers/promises";
+import type { RetryBudget } from "./nodes.ts";
 import { download, retryDelay } from "./transport.ts";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -63,6 +64,7 @@ export class StartupRate {
   }
 }
 
+class InvalidCache extends Error {}
 function validate(file: string) {
   const f = fs.openSync(file, "r");
   try {
@@ -70,42 +72,37 @@ function validate(file: string) {
     const reader = new mp4.FileHeadReader(f);
     const moov = mp4.findMoov(reader, size);
     if (!moov || moov.size > 16 * MiB || moov.start + moov.size > size)
-      throw Error("invalid index");
+      throw new InvalidCache("invalid index");
     let pos = 0,
       body = false;
     for (let i = 0; pos < size && i < 5000; i++) {
       const h = reader(pos, Math.min(size - pos, 16));
-      if (h.length < 8) throw Error("short header");
+      if (h.length < 8) throw new InvalidCache("short header");
       let len = h.readUInt32BE(0);
       if (len === 1) len = Number(h.readBigUInt64BE(8));
       else if (!len) len = size - pos;
-      if (len < 8 || len > size - pos) throw Error("bad size");
+      if (len < 8 || len > size - pos) throw new InvalidCache("bad size");
       body ||= h.toString("latin1", 4, 8) === "mdat" && len > 8;
       pos += len;
     }
-    if (!body || pos !== size) throw Error("bad media");
+    if (!body || pos !== size) throw new InvalidCache("bad media");
     return size;
   } finally {
     fs.closeSync(f);
   }
 }
 const indexBytes = 4096;
-function digest(file: string) {
-  const sha = createHash("sha256"),
-    fd = fs.openSync(file, "r"),
-    buffer = Buffer.allocUnsafe(256 * 1024);
-  try {
-    let n;
-    while ((n = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0)
-      sha.update(buffer.subarray(0, n));
-    return sha.digest("hex");
-  } finally {
-    fs.closeSync(fd);
-  }
+async function digest(file: string) {
+  const sha = createHash("sha256");
+  for await (const chunk of fs.createReadStream(file, {
+    highWaterMark: 256 * 1024,
+  }))
+    sha.update(chunk);
+  return sha.digest("hex");
 }
 const cacheKey = (show: string, ep: string, m: Media) =>
   hash([show, ep, m.track.trackId, m.track.resourceVersion].join(":"));
-function publishIndex(file: string, show: string, ep: string, m: Media) {
+async function publishIndex(file: string, show: string, ep: string, m: Media) {
   const tmp = file + ".index.part";
   try {
     const value = JSON.stringify({
@@ -114,7 +111,7 @@ function publishIndex(file: string, show: string, ep: string, m: Media) {
       episode: hash(ep),
       track: m.track,
       encrypted: !!m.encrypt,
-      sum: digest(file),
+      sum: await digest(file),
     });
     if (Buffer.byteLength(value) > indexBytes) throw Error("invalid index");
     fs.writeFileSync(tmp, value, { flag: "wx", mode: 0o600 });
@@ -135,7 +132,7 @@ export type Job = {
   show: string;
   ep: string;
   request: string;
-  retryBudget: { used: number };
+  retryBudget: RetryBudget;
   queued: number;
   started?: number;
   first?: number;
@@ -152,12 +149,12 @@ export type Job = {
   handles: number;
   blocked: number;
   presented?: boolean;
+  publishing?: boolean;
   reserved: number;
   received: number;
   abort: AbortController;
   ready: PromiseWithResolvers<Reader>;
   done: boolean;
-  cacheHit: boolean;
   delivery: "pending" | "full" | "progressive";
   timer?: NodeJS.Timeout;
   reader?: Reader;
@@ -165,7 +162,11 @@ export type Job = {
   running: boolean;
 };
 export type Open = (m: Media, options: RequestInit) => Promise<Response>;
+export type Disposition = "new" | "inflight" | "resident" | "disk";
+export type Attachment = { job: Job; disposition: Disposition };
 export class Store {
+  // Pin the file during asynchronous validation and share one pass per version.
+  private checks = new Map<string, Promise<number | undefined>>();
   onFailure?: (j: Job) => void;
   onEvent?: (data: Record<string, unknown>) => void;
   root: string;
@@ -261,6 +262,7 @@ export class Store {
     return [...this.jobs.values()].filter((j) => j.running);
   }
   makeRoom(add: number, except?: Job) {
+    if (add > this.cap) throw new Fault(507, "NO_SPACE", "缓存空间不足");
     const stat = fs.statfsSync(this.root);
     let free = stat.bavail * stat.bsize,
       used = 0;
@@ -277,7 +279,7 @@ export class Store {
         return { file, mtime: s.mtimeMs, size, key: n.slice(0, 64) };
       })
       .sort((a, b) => a.mtime - b.mtime);
-    const active = this.load;
+    const active = this.load.filter((j) => !j.publishing);
     const needed =
       active.reduce((n, j) => n + (j === except ? add : j.reserved), 0) +
       (except ? 0 : add);
@@ -285,12 +287,23 @@ export class Store {
     const full = () =>
       used + needed > this.cap ||
       free < Math.max(0, needed - written) + this.reserve;
+    const eligible = files.filter(
+      (f) => !this.jobs.has(f.key) && !this.checks.has(f.key),
+    );
+    if (full()) {
+      const reclaimable = eligible.reduce((n, f) => n + f.size, 0);
+      // Do not evict usable episodes for a reservation that cannot succeed.
+      if (
+        used - reclaimable + needed > this.cap ||
+        free + reclaimable < Math.max(0, needed - written) + this.reserve
+      )
+        throw new Fault(507, "NO_SPACE", "缓存空间不足");
+    }
     if (full())
       for (const j of active)
         if (j !== except && !j.watchers && !j.handles) j.abort.abort();
-    for (const f of files) {
+    for (const f of eligible) {
       if (!full() && Date.now() - f.mtime < this.ttl) break;
-      if (this.jobs.has(f.key)) continue;
       fs.unlinkSync(f.file);
       fs.rmSync(f.file + ".json", { force: true });
       used -= f.size;
@@ -298,17 +311,67 @@ export class Store {
     }
     if (full()) throw new Fault(507, "NO_SPACE", "缓存空间不足");
   }
-  attach(
+  private async validateCache(
+    dest: string,
+    show: string,
+    ep: string,
+    media: Media,
+  ) {
+    let size: number;
+    try {
+      if (Date.now() - fs.statSync(dest).mtimeMs >= this.ttl)
+        throw new InvalidCache("expired cache");
+      size = validate(dest);
+      if (!media.encrypt && media.track.bytes && size !== media.track.bytes)
+        throw new InvalidCache("bad cache");
+      if (fs.statSync(dest + ".json", { throwIfNoEntry: false })) {
+        let index;
+        try {
+          index = JSON.parse(fs.readFileSync(dest + ".json", "utf8"));
+        } catch (e) {
+          if (e instanceof SyntaxError) throw new InvalidCache("invalid index");
+          throw e;
+        }
+        if (index?.schema !== 1 || index.sum !== (await digest(dest)))
+          throw new InvalidCache("cache checksum");
+      } else await publishIndex(dest, show, ep, media);
+    } catch (e) {
+      if (!(e instanceof InvalidCache)) throw e;
+      fs.rmSync(dest, { force: true });
+      fs.rmSync(dest + ".json", { force: true });
+      return;
+    }
+    try {
+      fs.utimesSync(dest, new Date(), new Date());
+    } catch {
+      this.onEvent?.({ event: "cache_touch_failed" });
+    }
+    return size;
+  }
+  async attach(
     show: string,
     ep: string,
     media: Media,
     warm = false,
     request = "",
-    priorRetries = 0,
+    priorRetries: number | RetryBudget = 0,
     nextEpisode = false,
-  ) {
-    const { track } = media;
+  ): Promise<Attachment> {
     const key = cacheKey(show, ep, media);
+    const dest = path.join(this.root, key + ".mp4");
+    let size: number | undefined;
+    if (!this.jobs.has(key) && fs.statSync(dest, { throwIfNoEntry: false })) {
+      let check = this.checks.get(key);
+      if (!check) {
+        check = this.validateCache(dest, show, ep, media);
+        this.checks.set(key, check);
+      }
+      try {
+        size = await check;
+      } finally {
+        if (this.checks.get(key) === check) this.checks.delete(key);
+      }
+    }
     const hit = this.jobs.get(key);
     if (hit) {
       if (hit.abort.signal.aborted || hit.failure)
@@ -344,17 +407,20 @@ export class Store {
         }
         hit.watchers++;
       }
-      this.counters.merged++;
-      return hit;
+      if (hit.done) this.counters.hit++;
+      else this.counters.merged++;
+      return { job: hit, disposition: hit.done ? "resident" : "inflight" };
     }
-    const dest = path.join(this.root, key + ".mp4");
     const j: Job = {
       media,
       key,
       show,
       ep,
       request,
-      retryBudget: { used: priorRetries },
+      retryBudget:
+        typeof priorRetries === "number"
+          ? { used: priorRetries }
+          : priorRetries,
       queued: performance.now(),
       dest,
       nextEpisode,
@@ -366,36 +432,19 @@ export class Store {
       received: 0,
       abort: new AbortController(),
       ready: Promise.withResolvers<Reader>(),
-      cacheHit: false,
       done: false,
       delivery: "pending",
       running: false,
     };
     j.ready.promise.catch(() => {});
-    if (fs.existsSync(dest)) {
-      try {
-        if (Date.now() - fs.statSync(dest).mtimeMs >= this.ttl)
-          throw Error("expired cache");
-        const size = validate(dest);
-        if (!media.encrypt && track.bytes && size !== track.bytes)
-          throw Error("bad cache");
-        if (fs.existsSync(dest + ".json")) {
-          const index = JSON.parse(fs.readFileSync(dest + ".json", "utf8"));
-          if (index.schema !== 1 || index.sum !== digest(dest))
-            throw Error("cache checksum");
-        } else publishIndex(dest, show, ep, media);
-        fs.utimesSync(dest, new Date(), new Date());
-        j.cacheHit = j.done = true;
-        j.delivery = "progressive";
-        j.reader = completed(dest, size);
-        j.ready.resolve(j.reader);
-        this.counters.hit++;
-        this.jobs.set(key, j);
-        return j;
-      } catch {
-        fs.rmSync(dest, { force: true });
-        fs.rmSync(dest + ".json", { force: true });
-      }
+    if (size !== undefined) {
+      j.done = true;
+      j.delivery = "progressive";
+      j.reader = completed(dest, size);
+      j.ready.resolve(j.reader);
+      this.counters.hit++;
+      this.jobs.set(key, j);
+      return { job: j, disposition: "disk" };
     }
     if (media.cachedOnly)
       throw new Fault(503, "SOURCE_COOLDOWN", "缓存已失效，稍后重试", 30000);
@@ -409,7 +458,7 @@ export class Store {
     this.jobs.set(key, j);
     this.queue.push(j);
     this.pump();
-    return j;
+    return { job: j, disposition: "new" };
   }
   pump() {
     while (this.queue.length && this.load.length < this.limit) {
@@ -604,7 +653,9 @@ export class Store {
         },
       );
       try {
-        publishIndex(dest, j.show, j.ep, j.media);
+        // The renamed file now counts towards used space, not future writes.
+        j.publishing = true;
+        await publishIndex(dest, j.show, j.ep, j.media);
       } catch (e) {
         fs.rmSync(dest, { force: true });
         throw e;
@@ -629,6 +680,8 @@ export class Store {
         event: "source",
         nextEpisode: !!j.nextEpisode,
         warmRetried: !!j.warmRetried,
+        retriesUsed: j.retryBudget.used,
+        retriesExhausted: !!j.failure && j.retryBudget.used >= 2,
         request: j.request,
         queueMs: Math.round(j.started! - j.queued),
         firstByteMs: j.first ? Math.round(j.first - j.queued) : null,

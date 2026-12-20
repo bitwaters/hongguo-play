@@ -179,10 +179,10 @@ test("a repeated URL cannot revive an expired file or mix two versions", async (
       Buffer.alloc(4),
     ]);
   writeFileSync(key(m), Buffer.concat([box("ftyp"), box("moov"), box("mdat")]));
-  const j = store.attach("s", "e", m);
-  assert.equal(j.cacheHit, true);
+  const { job: j, disposition } = await store.attach("s", "e", m);
+  assert.equal(disposition, "disk");
   store.detach(j);
-  assert.throws(
+  await assert.rejects(
     () =>
       store.attach("s", "e", {
         ...video(720, primary, "rev2"),
@@ -191,7 +191,9 @@ test("a repeated URL cannot revive an expired file or mix two versions", async (
     { code: "SOURCE_COOLDOWN" },
   );
   utimesSync(key(m), new Date(0), new Date(0));
-  assert.throws(() => store.attach("s", "e", m), { code: "SOURCE_COOLDOWN" });
+  await assert.rejects(() => store.attach("s", "e", m), {
+    code: "SOURCE_COOLDOWN",
+  });
   assert.deepEqual(store.cached("s", "e"), []);
 });
 
@@ -482,5 +484,76 @@ test("next episode is counted once at readiness and once when adopted", async (t
   assert.equal(sessions.warmStats.requested, 1);
   assert.equal(sessions.warmStats.ready, 1);
   assert.equal(sessions.warmStats.adopted, 1);
+  assert.equal(store.counters.started, 1);
+});
+
+test("closing the first HTTP range before readiness leaves the shared session healthy", async (t) => {
+  const { server } = await import("../apps/api/server.ts");
+  const root = mkdtempSync(join(tmpdir(), "hg-cancel-"));
+  const source = {
+    detail: async () => ({ episodes: [{ id: "ep", available: true }] }),
+    resolve: async () => [
+      { ...current, track: { ...current.track, bytes: 36 } },
+    ],
+  } as unknown as Source;
+  const pending = Promise.withResolvers<Response>();
+  const { app, sessions, store } = server({
+    root,
+    source,
+    open: () => pending.promise,
+  });
+  t.after(async () => {
+    await app.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const seen = Promise.withResolvers<void>(),
+    closed = Promise.withResolvers<void>();
+  app.addHook("preHandler", async (r, reply) => {
+    if (r.url.startsWith("/stream/")) {
+      seen.resolve();
+      reply.raw.once("close", () => closed.resolve());
+    }
+  });
+  const origin = await app.listen({ host: "127.0.0.1", port: 0 });
+  const home = await fetch(origin + "/api/v1/instance");
+  const cookie = home.headers.get("set-cookie")!.split(";")[0];
+  await home.json();
+  const open = await fetch(origin + "/api/v1/playbacks", {
+    method: "POST",
+    headers: { origin, cookie, "content-type": "application/json" },
+    body: JSON.stringify({
+      seriesId: "series",
+      episodeId: "ep",
+      ability,
+      quality: 720,
+    }),
+  });
+  assert.equal(open.status, 200);
+  const p = (await open.json()) as { path: string; sessionId: string };
+  const ctrl = new AbortController();
+  const headers = { cookie, range: "bytes=0-35" };
+  const request = fetch(origin + p.path, { headers, signal: ctrl.signal });
+  await seen.promise;
+  ctrl.abort();
+  await assert.rejects(request, { name: "AbortError" });
+  await closed.promise;
+  const data = Buffer.concat(
+    ["ftyp", "moov", "mdat"].map((x) =>
+      Buffer.concat([
+        Buffer.from([0, 0, 0, 12]),
+        Buffer.from(x),
+        Buffer.alloc(4),
+      ]),
+    ),
+  );
+  pending.resolve(new Response(data, { headers: { "content-length": "36" } }));
+  const session = sessions.active.get(p.sessionId)!;
+  await session.job.ready.promise;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(session.state, "ready");
+  assert.equal(session.failure, null);
+  const ok = await fetch(origin + p.path, { headers });
+  assert.equal(ok.status, 206);
+  assert.deepEqual(Buffer.from(await ok.arrayBuffer()), data);
   assert.equal(store.counters.started, 1);
 });

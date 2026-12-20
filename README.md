@@ -2,7 +2,14 @@
 
 面向桌面浏览器的短剧播放器。后端负责目录、播放会话、媒体读取和缓存。浏览器优先原生播放，缺少可用的 HEVC 原生解码能力时使用 hevc.js。服务端无需安装 FFmpeg。观看进度、收藏和搜索历史保存在当前浏览器的 IndexedDB。
 
-**V2.3 支持主站直取及香港、上海双回源。** 默认不限播放、缓存填充和回源并发，按近期失败、首块时间、实际下载数及吞吐选路。请参阅[简化验收](docs/release-v2.md)和[回源部署、监测及告警](docs/media-nodes.md)。参见[开源项目对照、上游诊断与可选媒体出口](docs/upstream.md)。默认模式仅监听服务器回环地址，不提供用户认证。不要把该端口直接暴露到公网。
+**V2.4 支持主站直取及香港、上海双回源。** 默认不限播放、缓存填充和回源并发，按近期失败、首块时间、实际下载数及吞吐选路。请参阅[简化验收](docs/release-v2.md)和[回源部署、监测及告警](docs/media-nodes.md)。参见[开源项目对照、上游诊断与可选媒体出口](docs/upstream.md)。默认模式仅监听服务器回环地址，不提供用户认证。不要把该端口直接暴露到公网。
+
+## V2.4 稳定性更新
+
+- 正在下行的回源连接不会因上行空闲而中断。异常目录跳转只让本次请求失败。播放器创建会话时等待 8 秒后显示手动重试，15 秒后取消该请求，沿用两次额外尝试的预算。
+- 三节点下若主备主机不同，初次请求在响应头前遇到连接重置或连接被拒，优先尝试备选地址。备选也在响应头前出现同类错误时，最后一次机会留给按策略重新取源或下一集预热补偿。普通超时继续按线路调度。详见[回源与发布](docs/media-nodes.md)。
+- 媒体文件改用异步分块校验，同版本并发打开只校验一次。无法满足的新预留直接返回 507 并释放上游连接。过期、格式损坏和摘要不匹配的缓存会清理，临时读取异常保留文件，更新时间失败记录告警。
+- 升级回源网关时，从云端运行 [rollout.py](ops/origin/rollout.py) 协调部署，主站连续两次检查通过才确认升级。保留原来的 Tailscale 地址、流量卷和主站缓存卷。
 
 ## 从 GitHub 部署
 
@@ -12,7 +19,7 @@
 git clone --branch main --single-branch https://github.com/bitwaters/hongguo-play.git
 cd hongguo-play
 git rev-parse HEAD
-export VERSION="2.3.0-$(git rev-parse --short=7 HEAD)"
+export VERSION="2.4.0-$(git rev-parse --short=7 HEAD)"
 umask 077
 test -e .env || cp .env.example .env
 docker compose config --quiet
@@ -42,7 +49,7 @@ ssh -N -L 13100:127.0.0.1:3100 user@server
 
 ~~~bash
 export PUBLIC_IP=192.0.2.10
-export VERSION="2.3.0-$(git rev-parse --short=7 HEAD)"
+export VERSION="2.4.0-$(git rev-parse --short=7 HEAD)"
 docker compose -f compose.yaml -f compose.public.yaml config --quiet
 docker compose -f compose.yaml -f compose.public.yaml up -d --build --wait
 curl -fsSI "http://${PUBLIC_IP}:3100/"
@@ -52,7 +59,7 @@ curl -fsSI "http://${PUBLIC_IP}:3100/"
 
 如需直接为公网 IP 签发 HTTPS 证书，确认外部可以连通 TCP 443 后，给上面的两条 Compose 命令追加第三份配置文件（放在子命令前）`-f compose.public-tls.yaml`。Caddy 通过 TCP 443 向 Let's Encrypt 申请并自动续签短期 IP 证书。保留 `certificates` 卷，保持 443 可达，首次签发后用 `curl -fsSI "https://${PUBLIC_IP}/"` 和浏览器验证证书及播放。两种协议的会话和浏览器存储相互隔离。
 
-V2.3 公网配置默认使用 `PUBLIC_PLAY_LIMIT=0` 和 `DOWNLOAD_LIMIT=0`，播放和下载均不限名额。旧环境中的正整数仍然生效。更新时核对最终 Compose 配置。三节点部署另见[回源和监测说明](docs/media-nodes.md)。仅修改 Caddyfile 时要重建 `public` 容器以重新载入配置。
+V2.4 公网配置默认使用 `PUBLIC_PLAY_LIMIT=0` 和 `DOWNLOAD_LIMIT=0`，播放和下载均不限名额。旧环境中的正整数仍然生效。更新时核对最终 Compose 配置。三节点部署另见[回源和监测说明](docs/media-nodes.md)。仅修改 Caddyfile 时要重建 `public` 容器以重新载入配置。
 
 公网模式下 `FAILED_SESSION_MS` 默认为 90000 毫秒，给等待 60 秒后重试的浏览器留出网络延迟余量。失败时立即释放播放名额和媒体引用，仅保留失败会话记录供原访客重试。正常关闭和过期会话仍保留 60 秒。
 
@@ -62,7 +69,7 @@ V2.3 公网配置默认使用 `PUBLIC_PLAY_LIMIT=0` 和 `DOWNLOAD_LIMIT=0`，播
 
 首次渐进加载时，如果仅有一位观众正在等待读取、首帧尚未上报、媒体不支持续传且进度不足 10%，应用会检查连续两段各至少 6 秒的传输速度。两段的估算耗时均超过下载时限和剧集时长中较大值的两倍时，返回 `MEDIA_SLOW_START`，由播放器按原有预算重试。已上报出画、共享下载和重试中的传输跳过该检查。
 
-同一轨道有两个有效地址时，应用只在上游提供的完整地址中选择。收到首块数据后，将成功记在原候选域名上，耗时包含经过校验的跳转。每个进程最多记录 128 个主机，成功记录保留 5 分钟，响应前连接重置或拒绝的记录保留 90 秒。双方健康且各有至少两次有效读数时，近期加权首块耗时快 250 毫秒以上的备用地址优先。无记录时沿用主地址。连接重置或拒绝后换到另一主机，首次等待缩短为 250 毫秒。拒绝访问、限流、证书错误和收到跳转后发生的故障均不触发换址。
+同一轨道有两个有效地址时，应用只在上游提供的完整地址中选择。收到首块数据后，将成功记在原候选域名上，耗时包含经过校验的跳转。每个进程最多记录 128 个主机，成功记录保留 5 分钟，响应前连接重置或拒绝的记录保留 90 秒。双方健康且各有至少两次有效读数时，近期加权首块耗时快 250 毫秒以上的备用地址优先。无记录时沿用主地址。单出口连接重置或拒绝后换到另一主机，首次等待为 250 毫秒。三节点采用上面的共享预算策略。拒绝访问、限流、证书错误和收到跳转后发生的故障均不触发换址。
 
 可选的 Single 恢复只用于默认取源方式。需要先在部署网络验证 Single 返回地址的可达性，详见[取源对照与恢复条件](docs/upstream.md#取源对照与恢复条件)。播放器构建时将原生播放、软解控制和解码线程分别打包，原生出画时无需加载 HEVC 软件解码器。
 
@@ -82,7 +89,7 @@ V2.3 公网配置默认使用 `PUBLIC_PLAY_LIMIT=0` 和 `DOWNLOAD_LIMIT=0`，播
 
 | 变量 | 值 | 用途 |
 | --- | --- | --- |
-| `VERSION` | `2.3.0` | 镜像标签，不含 Git 标签前缀 v。未设置时 Compose 回落到 2.3.0 |
+| `VERSION` | `2.4.0` | 镜像标签，不含 Git 标签前缀 v。未设置时 Compose 回落到 2.4.0 |
 | `PORT` | 3100 | 仅映射到 127.0.0.1。修改后相应调整访问地址与 SSH 转发 |
 | `PLAYBACK_SOURCE` | kid | 播放信息适配器。旧版兼容选项为 rc11 |
 | `PLAYBACK_RECOVERY` | refresh | 主备连接故障后按原通道重新取源。可选 single 仅在 kid 的符合条件的重试中使用单集接口。单集接口返回空数据后暂停新调用 5 分钟，后续恢复使用原接口 |
@@ -104,7 +111,7 @@ test "$(git branch --show-current)" = main
 test -z "$(git status --porcelain)"
 git pull --ff-only origin main
 test "$(git rev-parse HEAD)" = "${EXPECTED_COMMIT:?请先设置已验证的完整提交号}"
-export VERSION="2.3.0-$(git rev-parse --short=7 HEAD)"
+export VERSION="2.4.0-$(git rev-parse --short=7 HEAD)"
 docker compose config --quiet
 docker compose build app
 docker compose up -d --no-build --wait --wait-timeout 120

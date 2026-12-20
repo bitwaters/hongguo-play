@@ -929,6 +929,12 @@ export function engine(
       void import(/* @vite-ignore */ source).catch(() => {});
     }
     try {
+      // No media watchdog is active until this request yields a session.
+      const deadline = AbortSignal.timeout(15000);
+      const slow = window.setTimeout(() => {
+        if (id === order && !signal.aborted)
+          status.value = "连接时间较长，可手动重试";
+      }, 8000);
       const p = await api<Playback>(
         "playbacks",
         "POST",
@@ -942,8 +948,18 @@ export function engine(
           prewarmId: use,
           retryCount: retries || undefined,
         },
-        signal,
-      );
+        AbortSignal.any([signal, deadline]),
+      )
+        .catch((e) => {
+          if (deadline.aborted && !signal.aborted)
+            throw new ApiError(
+              504,
+              "建立播放会话超时，请重试",
+              "SESSION_TIMEOUT",
+            );
+          throw e;
+        })
+        .finally(() => window.clearTimeout(slow));
       if (id !== order) {
         drop(activePath(p));
         return;

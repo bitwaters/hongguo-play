@@ -454,7 +454,8 @@ export function server(o: Options = {}) {
         ms: m.ms,
         delivery: s.job.delivery,
         bytesOnReport: s.job.received,
-        cacheHit: s.job.cacheHit,
+        cacheHit: s.disposition === "resident" || s.disposition === "disk",
+        disposition: s.disposition,
       });
     }
     return reply.code(204).send();
@@ -496,7 +497,13 @@ export function server(o: Options = {}) {
     );
     try {
       throttle(viewers.get(r)!.rateKey, "media");
-      const reader = await s.job.ready.promise;
+      const closed = Promise.withResolvers<never>();
+      const abortRead = () => closed.reject(cancel.signal.reason);
+      cancel.signal.addEventListener("abort", abortRead, { once: true });
+      const reader = await Promise.race([
+        s.job.ready.promise,
+        closed.promise,
+      ]).finally(() => cancel.signal.removeEventListener("abort", abortRead));
       signal.throwIfAborted();
       const size = reader.size;
       const etag = '"' + s.job.key + '"';
@@ -545,7 +552,8 @@ export function server(o: Options = {}) {
       });
       return reply.send(data);
     } catch (e) {
-      sessions.fail(s, e, r.id, "stream", undefined, seq);
+      if (cancel.signal.aborted) return;
+      if (!signal.aborted) sessions.fail(s, e, r.id, "stream", undefined, seq);
       throw e;
     }
   });

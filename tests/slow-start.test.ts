@@ -70,7 +70,7 @@ test("slow startup only interrupts an unshared stalled first attempt before outp
       async () =>
         new Response(stream, { headers: { "content-length": String(bytes) } }),
     );
-    const job = store.attach(
+    const { job } = await store.attach(
       "show",
       mode,
       media,
@@ -78,7 +78,7 @@ test("slow startup only interrupts an unshared stalled first attempt before outp
       "rate",
       mode === "retry" ? 1 : 0,
     );
-    if (mode === "shared") store.attach("show", mode, media);
+    if (mode === "shared") await store.attach("show", mode, media);
     if (mode === "playing") job.presented = true;
     if (mode === "resumable") job.canResume = true;
     controller.enqueue(Buffer.alloc(1024));

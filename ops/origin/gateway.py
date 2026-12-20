@@ -99,6 +99,10 @@ def link_state():
 
 
 class Gateway:
+    idle_seconds = 20
+    write_seconds = 20
+    lifetime_seconds = 135
+
     def __init__(self, role, peer, traffic, dial=connect):
         self.role, self.peer, self.traffic, self.dial = role, peer, traffic, dial
         if role not in ROLES:
@@ -117,15 +121,39 @@ class Gateway:
                     mbps=self.speed, cap=0, month=month(), day=self.traffic.today(),
                     history=list(self.traffic.data.get("history", {}).values()), **self.traffic.current())
 
-    async def pipe(self, reader, writer, key):
-        while True:
-            async with asyncio.timeout(20):
-                data = await reader.read(32768)
-                if not data:
-                    return
-                writer.write(data)
+    async def relay(self, reader, writer, remote, upstream):
+        # After a GET, only the response side may be active for many seconds.
+        # Idle time belongs to the tunnel. Bound each blocked write separately.
+        last_progress = time.monotonic()
+
+        async def pipe(source, target, key):
+            nonlocal last_progress
+            while data := await source.read(32768):
+                target.write(data)
                 self.traffic.add(key, len(data))
-                await writer.drain()
+                async with asyncio.timeout(self.write_seconds):
+                    await target.drain()
+                last_progress = time.monotonic()
+
+        async def idle():
+            while True:
+                remaining = last_progress + self.idle_seconds - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("idle tunnel")
+                await asyncio.sleep(remaining)
+
+        tasks = [asyncio.create_task(pipe(reader, upstream, "from_sv")),
+                 asyncio.create_task(pipe(remote, writer, "to_sv")),
+                 asyncio.create_task(idle())]
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED,
+                                         timeout=self.lifetime_seconds)
+            if not done or any(t.cancelled() or t.exception() for t in done):
+                self.interrupted += 1
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def handle(self, reader, writer):
         async def reply(code, body=b""):
@@ -158,16 +186,7 @@ class Gateway:
             self.opened += 1
             writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             await writer.drain()
-            tasks = [asyncio.create_task(self.pipe(reader, upstream, "from_sv")),
-                     asyncio.create_task(self.pipe(remote, writer, "to_sv"))]
-            try:
-                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED, timeout=135)
-                if not done or any(t.exception() for t in done):
-                    self.interrupted += 1
-            finally:
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+            await self.relay(reader, writer, remote, upstream)
         except (OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
             pass
         finally:

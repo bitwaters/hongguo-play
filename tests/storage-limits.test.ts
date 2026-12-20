@@ -75,15 +75,15 @@ test("the last viewer leaving a queued download cancels waiting reads without af
     await drain(store);
     rmSync(root, { force: true, recursive: true });
   });
-  const attach = (ep: string) =>
-    store.attach("show", ep, { ...video, url: ep });
-  const first = attach("first"),
-    waiting = attach("second"),
-    other = attach("second"),
-    last = attach("third");
+  const attach = async (ep: string) =>
+    (await store.attach("show", ep, { ...video, url: ep })).job;
+  const first = await attach("first"),
+    waiting = await attach("second"),
+    other = await attach("second"),
+    last = await attach("third");
   assert.equal(waiting, other);
   assert.equal(store.queue.length, 2);
-  assert.throws(() => store.attach("show", "warm", video, true), {
+  await assert.rejects(() => store.attach("show", "warm", video, true), {
     status: 429,
     code: "NO_SLOT",
   });
@@ -282,7 +282,15 @@ test("only a transient next episode prewarm gets one retry within the shared bud
       return response();
     });
     store.reserve = 0;
-    const job = store.attach("show", "episode", video, true, "req", used, next);
+    const { job } = await store.attach(
+      "show",
+      "episode",
+      video,
+      true,
+      "req",
+      used,
+      next,
+    );
     if (expected === 2) await job.ready.promise;
     else await assert.rejects(job.ready.promise);
     await drain(store);
@@ -302,7 +310,15 @@ test("closing a prewarm during backoff cancels its retry", async (t) => {
     throw new Fault(504, "MEDIA_DNS", "error");
   });
   store.reserve = 0;
-  const job = store.attach("show", "episode", video, true, "req", 0, true);
+  const { job } = await store.attach(
+    "show",
+    "episode",
+    video,
+    true,
+    "req",
+    0,
+    true,
+  );
   const stopped = assert.rejects(job.ready.promise);
   await setTimeout(50);
   store.detach(job, true);
@@ -310,4 +326,125 @@ test("closing a prewarm during backoff cancels its retry", async (t) => {
   await drain(store);
   assert.equal(calls, 1);
   assert.equal(store.jobs.size, 0);
+});
+
+test("capacity failure cancels the body and cannot evict media for an impossible reservation", async (t) => {
+  const fs = await import("node:fs");
+  const root = mkdtempSync(join(tmpdir(), "hg-no-space-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let cancels = 0;
+  const store = new Store(root, async (m) =>
+    m === video
+      ? response()
+      : new Response(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(data);
+            },
+            cancel() {
+              cancels++;
+            },
+          }),
+          { headers: { "content-length": "100000" } },
+        ),
+  );
+  store.reserve = 0;
+  store.cap = 80000;
+  const { job } = await store.attach("s", "old", video);
+  await drain(store);
+  store.detach(job);
+  const { job: big } = await store.attach("s", "big", {
+    ...video,
+    track: { ...video.track, bytes: 100000 },
+  });
+  await assert.rejects(big.ready.promise, { status: 507, code: "NO_SPACE" });
+  await drain(store);
+  store.detach(big);
+  assert.equal(cancels, 1);
+  assert.equal(store.counters.failed, 1);
+  assert.equal(store.counters.cancelled, 0);
+  assert.equal(fs.existsSync(job.dest), true);
+  store.reserve = Number.MAX_SAFE_INTEGER;
+  assert.throws(() => store.makeRoom(1), { code: "NO_SPACE" });
+  assert.equal(fs.existsSync(job.dest), true);
+  store.reserve = 0;
+  store.makeRoom(store.cap);
+  assert.equal(fs.existsSync(job.dest), false);
+});
+
+test("disk startup failure releases an already opened response", async (t) => {
+  const fs = (await import("node:fs")).default;
+  const root = mkdtempSync(join(tmpdir(), "hg-disk-error-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let cancels = 0;
+  const store = new Store(
+    root,
+    async () =>
+      new Response(
+        new ReadableStream({
+          cancel() {
+            cancels++;
+          },
+        }),
+        { headers: { "content-length": "36" } },
+      ),
+  );
+  const original = fs.openSync;
+  t.mock.method(fs, "openSync", (...args: Parameters<typeof original>) => {
+    if (String(args[0]).endsWith(".part"))
+      throw Object.assign(Error("too many files"), { code: "EMFILE" });
+    return original(...args);
+  });
+  const { job } = await store.attach("s", "a", video);
+  await assert.rejects(job.ready.promise, { code: "EMFILE" });
+  assert.equal(cancels, 1);
+  store.detach(job);
+});
+
+test("cache disposition is per viewer, verified once and retained on a failed time update", async (t) => {
+  const fs = (await import("node:fs")).default;
+  const root = mkdtempSync(join(tmpdir(), "hg-cache-hit-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const gate = Promise.withResolvers<void>();
+  const store = new Store(root, async () => {
+    await gate.promise;
+    return response();
+  });
+  const a = await store.attach("s", "e", video);
+  const b = await store.attach("s", "e", video);
+  gate.resolve();
+  await drain(store);
+  const c = await store.attach("s", "e", video);
+  assert.deepEqual(
+    [a.disposition, b.disposition, c.disposition],
+    ["new", "inflight", "resident"],
+  );
+  assert.equal(store.counters.merged, 1);
+  assert.equal(store.counters.hit, 1);
+  for (const item of [a, b, c]) store.detach(item.job);
+  const read = t.mock.method(fs, "createReadStream");
+  const touch = t.mock.method(fs, "utimesSync", () => {
+    throw Object.assign(Error("time"), { code: "EIO" });
+  });
+  const cached = { ...video, cachedOnly: true };
+  const one = store.attach("s", "e", cached),
+    two = store.attach("s", "e", cached);
+  // A file under verification must be pinned even while its readers are pending.
+  store.makeRoom(0);
+  assert.throws(() => store.makeRoom(store.cap), { code: "NO_SPACE" });
+  const [d, e] = await Promise.all([one, two]);
+  assert.deepEqual([d.disposition, e.disposition], ["disk", "resident"]);
+  assert.equal(d.job, e.job);
+  assert.equal(touch.mock.calls.length, 1);
+  assert.equal(read.mock.calls.length, 1);
+  assert.equal(fs.existsSync(d.job.dest), true);
+  store.detach(d.job);
+  store.detach(e.job);
+  const broken = Buffer.from(data);
+  broken[broken.length - 1] ^= 1;
+  writeFileSync(d.job.dest, broken);
+  await assert.rejects(store.attach("s", "e", cached), {
+    code: "SOURCE_COOLDOWN",
+  });
+  assert.equal(fs.existsSync(d.job.dest), false);
 });

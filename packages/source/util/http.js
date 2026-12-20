@@ -89,7 +89,13 @@ function sendOnce(req, redirectsLeft) {
         if (redirectsLeft > 0 && res.statusCode >= 300 && res.statusCode < 400 && loc) {
           let m = method;
           if (res.statusCode === 303 || m === 'POST') m = 'GET';
-          const nextUrl = new URL(loc, u).toString();
+          let nextUrl;
+          try {
+            nextUrl = new URL(loc, u).toString();
+          } catch {
+            reject(Object.assign(new Error('上游跳转地址无效'), { code: 'INVALID_REDIRECT' }));
+            return;
+          }
           const nh = Object.assign({}, headers);
           let nb = body;
           if (m === 'GET') {

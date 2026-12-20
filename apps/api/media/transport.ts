@@ -3,7 +3,7 @@ import type { LookupFunction } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { createRequire } from "node:module";
 import ipaddr from "ipaddr.js";
-import { fleet, Journey, tunnelRequest } from "./nodes.ts";
+import { fleet, Journey, tunnelRequest, type RetryBudget } from "./nodes.ts";
 import { Agent, EnvHttpProxyAgent } from "undici";
 import { Fault, hash } from "../common.ts";
 
@@ -139,7 +139,7 @@ type Policy = {
   firstByteMs?: number;
   stallMs?: number;
   backoffMs?: number;
-  budget?: { used: number };
+  budget?: RetryBudget;
   trace?: Trace;
   representation?: (canResume: boolean) => void;
   pause?: (status: number, ms: number) => void;
@@ -217,6 +217,7 @@ export async function download(
       initial = second;
     }
   }
+  const separateHosts = !!second && second.hostname !== supplied.hostname;
   let firstConnection: "primary" | "backup" | undefined = "primary";
   const stop = new AbortController();
   const signal = AbortSignal.any([parent, stop.signal]);
@@ -273,6 +274,10 @@ export async function download(
         (send) => follow(offset, send),
         budget,
         !!alternate && alternate !== initial.href,
+        separateHosts &&
+          offset === null &&
+          ((firstConnection === "primary" && budget.used === 0) ||
+            (firstConnection === "backup" && budget.used === 1)),
       );
     } catch (e) {
       if (

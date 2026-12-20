@@ -4,6 +4,7 @@ import { ProxyAgent } from "undici";
 import { Fault, hash, number } from "../common.ts";
 
 export type Route = "sv" | "hk" | "sh";
+export type RetryBudget = { used: number; tried?: Set<Route> };
 type Remote = Exclude<Route, "sv">;
 type Trace = (fields: Record<string, unknown>) => void;
 type Health = {
@@ -418,7 +419,6 @@ async function firstChunk(response: Response, signal: AbortSignal) {
 export class Journey {
   private pinned?: Route;
   private release?: () => void;
-  private tried = new Set<Route>();
   finish() {
     this.release?.();
     this.release = undefined;
@@ -484,8 +484,9 @@ export class Journey {
     work: (
       send: (url: string, init: RequestInit) => Promise<Response>,
     ) => Promise<Response>,
-    budget: { used: number },
+    budget: RetryBudget,
     hasBackup = false,
+    reserveForRefresh = false,
   ) {
     if (this.pinned) {
       const route = this.pinned;
@@ -495,7 +496,7 @@ export class Journey {
       host,
       this.warm,
       Date.now(),
-      this.tried,
+      budget.tried,
     );
     for (const [index, route] of routes.entries()) {
       parent.throwIfAborted();
@@ -519,7 +520,8 @@ export class Journey {
           ctrl.abort(new Fault(504, "MEDIA_CONNECT_TIMEOUT", "媒体连接超时")),
         budgetMs,
       );
-      let terminal = false;
+      let terminal = false,
+        receivedHeaders = false;
       // Aborting a TLS handshake can complete late. Bound the caller's
       // wait as well, and prevent abandoned redirects from starting a hop.
       const release = this.scheduler.reserve(route);
@@ -539,6 +541,7 @@ export class Journey {
             void r.body?.cancel().catch(() => {});
             throw signal.reason;
           }
+          receivedHeaders = true;
           terminal =
             (r.status !== 200 &&
               ![301, 302, 303, 307, 308].includes(r.status)) ||
@@ -570,7 +573,7 @@ export class Journey {
         )
           throw e;
         const ms = Math.round(performance.now() - start);
-        this.tried.add(route);
+        (budget.tried ??= new Set()).add(route);
         this.scheduler.note(route, host, ms, false);
         this.trace({
           stage: "route",
@@ -580,7 +583,24 @@ export class Journey {
           budgetMs: Math.round(budgetMs),
           code: ctrl.signal.aborted ? "TIMEOUT" : "NETWORK",
         });
+        // A hard connection failure before headers can try a distinct
+        // backup immediately. Keep the final attempt for a fresh descriptor
+        // (or next-episode compensation) if that connection also fails.
+        const cause = (e as any)?.cause?.code ?? (e as any)?.code;
+        const reserve =
+          reserveForRefresh &&
+          !receivedHeaders &&
+          !ctrl.signal.aborted &&
+          (cause === "ECONNRESET" || cause === "ECONNREFUSED");
         ctrl.abort();
+        if (reserve) {
+          this.trace({
+            stage: "route-reserve",
+            reason: hasBackup ? "backup" : "refresh",
+            remaining: 2 - budget.used,
+          });
+          break;
+        }
       } finally {
         if (this.release !== release) release();
         signal.removeEventListener("abort", stop);

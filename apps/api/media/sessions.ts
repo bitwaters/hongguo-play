@@ -9,7 +9,7 @@ import {
   type Failure,
 } from "../../../packages/contracts/index.ts";
 import { bad, Fault, issue, limited, number, unavailable } from "../common.ts";
-import { Store, type Job } from "./store.ts";
+import { Store, type Job, type Disposition } from "./store.ts";
 const lostEndpoints = (code?: string) =>
   code === "MEDIA_ENDPOINTS_FAILED" || code === "MEDIA_BACKUP_COOLDOWN";
 export type Session = {
@@ -21,6 +21,7 @@ export type Session = {
   ep: string;
   expires: number;
   job: Job;
+  disposition: Disposition;
   state: Playback["state"];
   stop: AbortController;
   rev: number;
@@ -156,7 +157,7 @@ export class Sessions {
       tracks: s.tracks,
       track: s.job.media.track,
       resourceVersion: s.job.media.track.resourceVersion,
-      cacheHit: s.job.cacheHit,
+      cacheHit: s.disposition === "disk" || s.disposition === "resident",
       retryCount: s.job.retryBudget.used || undefined,
       delivery: s.job.delivery,
       revision: s.rev,
@@ -310,36 +311,53 @@ export class Sessions {
       throw limited();
     this.pending++;
     try {
+      const failed =
+        retryCount > 0 &&
+        prior &&
+        prior.show === seriesId &&
+        prior.ep === episodeId &&
+        prior.state === "failed" &&
+        lostEndpoints(prior.failure?.errorCode)
+          ? prior
+          : undefined;
       const { media, tracks } = await this.select(
         seriesId,
         episodeId,
         ability,
         quality,
-        retryCount > 0 &&
-          prior &&
-          prior.show === seriesId &&
-          prior.ep === episodeId &&
-          prior.state === "failed" &&
-          lostEndpoints(prior.failure?.errorCode)
-          ? prior
-          : undefined,
+        failed,
       );
-      if (prior?.state === "closed")
-        throw new Fault(410, "EXPIRED", "播放会话已结束");
-      if (!allowed()) throw new Fault(403, "CLOSED", "本次请求已取消");
-      if (
-        this.count - (prior && !prior.stop.signal.aborted ? 1 : 0) >=
-        this.limit
-      )
-        throw limited();
-      const job = this.store.attach(
+      const admit = () => {
+        if (prior?.state === "closed")
+          throw new Fault(410, "EXPIRED", "播放会话已结束");
+        if (!allowed()) throw new Fault(403, "CLOSED", "本次请求已取消");
+        if (
+          this.count - (prior && !prior.stop.signal.aborted ? 1 : 0) >=
+          this.limit
+        )
+          throw limited();
+      };
+      admit();
+      const { job, disposition } = await this.store.attach(
         seriesId,
         episodeId,
         media,
         false,
         request,
-        retryCount,
+        failed
+          ? {
+              used: Math.max(retryCount, failed.job.retryBudget.used),
+              tried: new Set(failed.job.retryBudget.tried),
+            }
+          : retryCount,
       );
+      // The request or the replaced session may have closed during validation.
+      try {
+        admit();
+      } catch (error) {
+        this.store.detach(job);
+        throw error;
+      }
       const s: Session = {
         id: randomUUID(),
         request,
@@ -348,6 +366,7 @@ export class Sessions {
         show: seriesId,
         ep: episodeId,
         job,
+        disposition,
         tracks,
         expires: Date.now() + this.lease,
         state: job.reader ? "ready" : "preparing",
@@ -438,9 +457,9 @@ export class Sessions {
       (downshift && side(media.track) !== input.quality)
     )
       return { state: "skipped" };
-    let job;
+    let attached;
     try {
-      job = this.store.attach(
+      attached = await this.store.attach(
         s.show,
         input.episodeId,
         media,
@@ -452,6 +471,12 @@ export class Sessions {
     } catch {
       return { state: "skipped" };
     }
+    const { job, disposition } = attached;
+    if (s.stop.signal.aborted || s.warm || s.expires <= Date.now()) {
+      this.store.detach(job, true);
+      return { state: "skipped" };
+    }
+    const cached = disposition === "resident" || disposition === "disk";
     const id = randomUUID();
     s.warm = id;
     this.warming.set(id, {
@@ -464,7 +489,7 @@ export class Sessions {
     });
     if (!downshift) {
       this.warmStats.requested++;
-      if (job.cacheHit) this.warmStats.cached++;
+      if (cached) this.warmStats.cached++;
       job.ready.promise.then(
         () => this.warmStats.ready++,
         () => {
@@ -502,6 +527,6 @@ export class Sessions {
         return { state: "skipped" };
       }
     }
-    return { id, state: job.cacheHit ? "cached" : "preparing" };
+    return { id, state: cached ? "cached" : "preparing" };
   }
 }
