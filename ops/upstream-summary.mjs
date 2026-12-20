@@ -7,6 +7,9 @@ const report = {
   opens: counts(),
   playbackErrors: counts(),
   mediaHeaders: counts(),
+  selections: counts(),
+  candidates: counts(),
+  firstBytes: counts(),
   hostGroups: counts(),
   downloads: counts(),
   firstFrames: counts(),
@@ -50,6 +53,13 @@ function header(e) {
     return e.connection;
   return reason(e.code);
 }
+function hostKey(map, host) {
+  return typeof host === "string" &&
+    /^[a-f0-9]{12}$/.test(host) &&
+    (map[host] || Object.keys(map).length < 128)
+    ? host
+    : "other";
+}
 
 for await (const line of createInterface({
   input: process.stdin,
@@ -76,16 +86,19 @@ for await (const line of createInterface({
       ? e.result
       : "failed:" + reason(e.errorCode);
     increment(report.downloads, result);
+  } else if (e.event === "media_request" && e.stage === "selection") {
+    if (["primary", "backup"].includes(e.choice))
+      increment(report.selections, e.choice);
+    for (const host of new Set([e.primaryHost, e.backupHost])) {
+      if (host) increment(report.candidates, hostKey(report.candidates, host));
+    }
+  } else if (e.event === "media_request" && e.stage === "first-byte") {
+    increment(report.firstBytes, hostKey(report.firstBytes, e.host));
   } else if (e.event === "media_request" && e.stage === "headers") {
     const category = header(e);
     increment(report.mediaHeaders, category);
     // Only the existing truncated host digest can be included. Cap cardinality.
-    const key =
-      typeof e.host === "string" &&
-      /^[a-f0-9]{12}$/.test(e.host) &&
-      (report.hostGroups[e.host] || Object.keys(report.hostGroups).length < 128)
-        ? e.host
-        : "other";
+    const key = hostKey(report.hostGroups, e.host);
     increment((report.hostGroups[key] ??= counts()), category);
   }
 }

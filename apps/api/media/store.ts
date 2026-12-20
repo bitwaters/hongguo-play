@@ -405,7 +405,12 @@ export class Store {
               job.canResume = enabled;
             },
             trace: (fields) =>
-              this.onEvent?.({ event: "media_request", request, ...fields }),
+              this.onEvent?.({
+                event: "media_request",
+                request,
+                recovery: m.recovery,
+                ...fields,
+              }),
             pause: (status, ms) =>
               this.pauses.set(m, { status, until: Date.now() + ms }),
           });

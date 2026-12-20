@@ -14,6 +14,22 @@ test("offline diagnostics keep API failures, connection attempts, jobs and frame
     { event: "open", cacheHit: true },
     { event, stage, host, connection: "ECONNRESET", code: "MEDIA_CONNECT" },
     { event, stage, host, connection: "ECONNREFUSED" },
+    {
+      event,
+      stage: "selection",
+      primaryHost: host,
+      backupHost: host,
+      choice: "primary",
+    },
+    {
+      event,
+      stage: "selection",
+      primaryHost: host,
+      backupHost: hidden,
+      choice: "backup",
+    },
+    { event, stage: "first-byte", host, ms: 28 },
+    { event, stage: "first-byte", host: hidden, ms: 32 },
     { event, stage, host, status: 429 },
     { event, stage: "retry", host, reason: hidden },
     { event, stage, host: hidden, status: 200, url: hidden },
@@ -39,6 +55,9 @@ test("offline diagnostics keep API failures, connection attempts, jobs and frame
     http429: 1,
   });
   assert.deepEqual(out.hostGroups.other, { http200: 1 });
+  assert.deepEqual(out.selections, { primary: 1, backup: 1 });
+  assert.deepEqual(out.candidates, { [host]: 2, other: 1 });
+  assert.deepEqual(out.firstBytes, { [host]: 1, other: 1 });
   assert.deepEqual(out.downloads, {
     "failed:MEDIA_WAIT": 1,
     complete: 1,

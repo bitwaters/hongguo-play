@@ -388,3 +388,110 @@ test("a previous success clears failures and the last attempt never adds a retry
   assert.equal(last.options.budget.used, 2);
   assert.deepEqual(last.calls, [primary]);
 });
+
+test("credit the supplied host only after payload through a redirect, without logging URLs", async () => {
+  const history = new EndpointHistory();
+  const details: any[] = [];
+  const final = "https://edge.fqnovelvod.com/result?private=secret";
+  const pair = mock(
+    connectionError(),
+    new Response(null, { status: 302, headers: { location: final } }),
+    new Response("chunk"),
+  );
+  const response = await download(primary, signal, {
+    ...pair.options,
+    history,
+    trace: (e) => details.push(e),
+  });
+  assert.equal(await response.text(), "chunk");
+  assert.deepEqual(pair.calls, [primary, backup, final]);
+  assert.equal(history.score(new URL(backup).hostname), 1);
+  assert.equal(history.score(new URL(final).hostname), 0);
+  const selections = details.filter((e) => e.stage === "selection");
+  assert.equal(selections.length, 1);
+  assert.equal(selections[0].choice, "primary");
+  assert.match(selections[0].primaryHost, /^[a-f0-9]{12}$/);
+  const bytes = details.filter((e) => e.stage === "first-byte");
+  assert.equal(bytes.length, 1);
+  assert.equal(bytes[0].host, selections[0].backupHost);
+  assert.doesNotMatch(
+    JSON.stringify(details),
+    /https:|secret|slot=|fqnovelvod/,
+  );
+  const next = mock(new Response("fast"));
+  await (
+    await download(primary, signal, {
+      ...next.options,
+      history,
+      trace: (e) => details.push(e),
+    })
+  ).text();
+  assert.deepEqual(next.calls, [backup]);
+  assert.equal(
+    details.filter((e) => e.stage === "selection").at(-1).choice,
+    "backup",
+  );
+});
+test("empty response and short reads without payload do not establish health", async () => {
+  for (const response of [
+    new Response(null),
+    new Response("", { headers: { "content-length": "5" } }),
+  ]) {
+    const history = new EndpointHistory();
+    const x = mock(response);
+    await assert.rejects(async () =>
+      (await download(primary, signal, { ...x.options, history })).text(),
+    );
+    assert.equal(history.score(new URL(primary).hostname), 0);
+  }
+});
+test("latency breaks healthy ties only with repeated samples and a material difference", async (t) => {
+  const history = new EndpointHistory();
+  let now = 2000;
+  t.mock.method(Date, "now", () => now);
+  const a = new URL(primary).hostname,
+    b = new URL(backup).hostname;
+  for (const host of [a, b]) history.note(host, true, 600);
+  history.note(b, true, 60);
+  assert.equal(history.preferBackup(a, b), false);
+  history.note(a, true, 600);
+  assert.equal(history.preferBackup(a, b), false);
+  history.note(b, true, 60);
+  assert.equal(history.preferBackup(a, b), true);
+  const next = mock(new Response("abc"));
+  await (await download(primary, signal, { ...next.options, history })).text();
+  assert.deepEqual(next.calls, [backup]);
+  history.note(b, false);
+  assert.equal(history.preferBackup(a, b), false);
+  history.note(b, true, 10);
+  assert.equal(history.preferBackup(a, b), false);
+  now += 300001;
+  assert.equal(history.score(a), 0);
+  assert.equal(history.preferBackup(a, b), false);
+});
+
+test("only a pre-response switch to another hostname shortens the fallback wait", async () => {
+  for (const [url, ms] of [
+    [backup, 250],
+    [primary + "-other", 1000],
+  ] as const) {
+    const ctrl = new AbortController();
+    let wait: number | undefined;
+    const x = mock(connectionError());
+    await assert.rejects(
+      download(primary, ctrl.signal, {
+        request: x.options.request,
+        backupUrl: url,
+        trace: (event) => {
+          if (event.stage === "retry") {
+            wait = event.waitMs as number;
+            ctrl.abort();
+          }
+        },
+      }),
+      { name: "AbortError" },
+    );
+    assert.equal(wait, ms);
+    assert.deepEqual(x.calls, [primary]);
+  }
+});

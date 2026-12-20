@@ -167,7 +167,7 @@ async function fetch(vid, quality, opts) {
           code: 'PLAYBACK_CIRCUIT_OPEN', retryAfterMs: delay,
         });
       }
-      return await resolveModel(vid, await getPlaybackDevice());
+      return await resolveModel(vid, await getPlaybackDevice(), opts?.singleOnly === true);
     } finally {
       Guard.releaseProbe();
     }
@@ -359,9 +359,14 @@ async function requestModel(route, vid, identity) {
   return modelOfPlayer(await postPlaybackV5(body, vid, identity), vid);
 }
 
-async function resolveModel(vid, identity) {
+async function resolveModel(vid, identity, singleOnly = false) {
   let failure;
-  for (const route of Guard.plan()) {
+  const plan = Guard.plan();
+  // A budgeted media recovery may narrow the current plan, never expand it.
+  if (singleOnly && !plan.includes('single')) {
+    throw Object.assign(new Error(Guard.blockedMessage()), { code: 'PLAYBACK_CIRCUIT_OPEN' });
+  }
+  for (const route of singleOnly ? ['single'] : plan) {
     try {
       const info = await modelInfo(await requestModel(route, vid, identity));
       Guard.record(route, 'ok');

@@ -12,6 +12,7 @@ import { bad, Fault, hash, Memo, unavailable } from "../common.ts";
 export type Input = Record<string, string>;
 export type Media = {
   track: Track;
+  recovery?: "single";
   url: string;
   backupUrl?: string;
   encrypt?: boolean;
@@ -22,7 +23,7 @@ export type Media = {
 export interface Source {
   list(q: Input): Promise<Catalog>;
   detail(id: string): Promise<Details>;
-  resolve(id: string, ep: Episode): Promise<Media[]>;
+  resolve(id: string, ep: Episode, failedPair?: boolean): Promise<Media[]>;
   canPrewarm?(): boolean;
   image(key: string): Promise<{ type: string; data: Buffer }>;
   invalidate?(id: string, media?: Media): void;
@@ -48,9 +49,12 @@ const filters = {
 };
 export function production(
   provider = process.env.PLAYBACK_SOURCE || "kid",
+  recovery = process.env.PLAYBACK_RECOVERY || "refresh",
 ): Source {
   if (!["kid", "rc11"].includes(provider))
     throw Error("invalid PLAYBACK_SOURCE");
+  if (!["refresh", "single"].includes(recovery))
+    throw Error("invalid PLAYBACK_RECOVERY");
   const client = require("../../../packages/source/service/client.js"),
     upstream = require("../../../packages/source/service/app-source.js"),
     guard = require("../../../packages/source/service/upstream-guard.js");
@@ -163,13 +167,17 @@ export function production(
       const state = guard.state();
       return !state.consecutive && !state.limitMs && !state.probing;
     },
-    resolve(id, ep) {
-      return sources.get(ep.id, 300000, async () => {
+    resolve(id, ep, failedPair = false) {
+      const singleOnly =
+        provider === "kid" && recovery === "single" && failedPair;
+      // Coalesce concurrent retries without replacing the normal playback model.
+      const cacheKey = singleOnly ? "single:" + ep.id : ep.id;
+      return sources.get(cacheKey, 300000, async () => {
         const rows =
-          provider === "kid"
+          provider === "kid" && !singleOnly
             ? await kidTracks(ep.id)
             : await upstream
-                .fetch(ep.id, "best", { all: true })
+                .fetch(ep.id, "best", { all: true, singleOnly })
                 .catch((e: any) => {
                   const remaining = Math.max(
                     0,
@@ -189,7 +197,10 @@ export function production(
                       "片源请求过多，请稍后重试",
                       e.retryAfterMs || guard.state().limitMs || 60000,
                     );
-                  if (e.status === 403 || e.code === "BUSINESS_REJECTED")
+                  if (
+                    [401, 403].includes(e.status) ||
+                    e.code === "BUSINESS_REJECTED"
+                  )
                     throw new Fault(403, "SOURCE_DENIED", "该集目前无法访问");
                   if (e.code === "PLAYBACK_EMPTY_RESPONSE")
                     throw new Fault(
@@ -211,7 +222,9 @@ export function production(
           const trackId = hash(
             [codec, r.width, r.height, r.definition].join("-"),
           ).slice(0, 16);
-          const key = r.resource || randomUUID();
+          const key = singleOnly
+            ? hash(["single", trackId, r.resource || r.url].join(":"))
+            : r.resource || randomUUID();
           const track = {
             trackId,
             codec,
@@ -229,6 +242,7 @@ export function production(
           };
           return {
             track,
+            ...(singleOnly && { recovery: "single" as const }),
             url: r.url,
             backupUrl: r.backupUrl,
             encrypt: r.encrypt,
@@ -238,12 +252,18 @@ export function production(
       });
     },
     invalidate(ep, media) {
-      const entry = sources.entries.get(ep);
-      if (!media || !entry) return void sources.entries.delete(ep);
+      if (!media) {
+        sources.entries.delete(ep);
+        sources.entries.delete("single:" + ep);
+        return;
+      }
+      const key = media.recovery === "single" ? "single:" + ep : ep;
+      const entry = sources.entries.get(key);
+      if (!entry) return;
       void entry.value.then(
         (rows) => {
-          if (sources.entries.get(ep) === entry && rows.includes(media))
-            sources.entries.delete(ep);
+          if (sources.entries.get(key) === entry && rows.includes(media))
+            sources.entries.delete(key);
         },
         () => {},
       );

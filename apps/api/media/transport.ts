@@ -82,20 +82,47 @@ type Trace = (fields: Record<string, unknown>) => void;
 // Short-lived hints about TCP reachability, never URLs or credentials.
 // Only rank the two endpoints already supplied for this same representation.
 export class EndpointHistory {
-  private recent = new Map<string, { score: number; until: number }>();
-  note(host: string, connected: boolean) {
-    const prior = this.score(host);
+  private recent = new Map<
+    string,
+    { score: number; until: number; samples: number; firstByteMs: number }
+  >();
+  private current(host: string) {
+    const row = this.recent.get(host);
+    return row && row.until > Date.now() ? row : undefined;
+  }
+  note(host: string, connected: boolean, ms?: number) {
+    const prior = this.current(host);
     this.recent.delete(host);
     if (this.recent.size >= 128)
       this.recent.delete(this.recent.keys().next().value!);
+    const measured = connected && ms !== undefined && Number.isFinite(ms);
     this.recent.set(host, {
-      score: connected ? 1 : prior < 0 ? -2 : -1,
+      score: connected ? 1 : (prior?.score ?? 0) < 0 ? -2 : -1,
       until: Date.now() + (connected ? 300000 : 90000),
+      samples: measured ? (prior?.samples ?? 0) + 1 : 0,
+      firstByteMs: !measured
+        ? 0
+        : prior?.samples
+          ? 0.65 * prior.firstByteMs + 0.35 * ms
+          : ms,
     });
   }
   score(host: string) {
-    const row = this.recent.get(host);
-    return row && row.until > Date.now() ? row.score : 0;
+    return this.current(host)?.score ?? 0;
+  }
+  preferBackup(primary: string, backup: string) {
+    const a = this.current(primary),
+      b = this.current(backup);
+    if ((a?.score ?? 0) !== (b?.score ?? 0))
+      return (b?.score ?? 0) > (a?.score ?? 0);
+    // Preserve provider order for sparse measurements and small fluctuations.
+    return !!(
+      a &&
+      b &&
+      a.samples >= 2 &&
+      b.samples >= 2 &&
+      a.firstByteMs - b.firstByteMs > 250
+    );
   }
 }
 const upstreamHistory = new EndpointHistory();
@@ -172,17 +199,15 @@ export async function download(
   const history =
     policy.history ?? (policy.request ? undefined : upstreamHistory);
   let alternate = policy.backupUrl;
-  if (history && alternate) {
-    let second: URL | undefined;
+  const supplied = initial;
+  let second: URL | undefined;
+  if (alternate) {
     try {
       second = mediaTarget(alternate);
     } catch {
       // Leave the original first choice intact. Recheck on actual fallback.
     }
-    if (
-      second &&
-      history.score(second.hostname) > history.score(initial.hostname)
-    ) {
+    if (second && history?.preferBackup(initial.hostname, second.hostname)) {
       alternate = initial.href;
       initial = second;
     }
@@ -193,20 +218,37 @@ export async function download(
   const send = policy.request ?? request,
     trace = policy.trace ?? (() => {});
   const budget = policy.budget ?? { used: 0 };
+  trace({
+    stage: "selection",
+    primaryHost: hash(supplied.hostname).slice(0, 12),
+    backupHost: second && hash(second.hostname).slice(0, 12),
+    choice: supplied === initial ? "primary" : "backup",
+  });
+  let started = performance.now();
   let delivered = 0,
     tail = Buffer.alloc(0);
   let validator = "",
     length = 0;
-  async function retry(reason: string) {
+  async function retry(reason: string, differentHost = false) {
     if (budget.used >= 2) return false;
     signal.throwIfAborted();
     const retries = ++budget.used;
-    trace({ stage: "retry", attempt: retries, reason, offset: delivered });
-    await delay((policy.backoffMs ?? 1000) * retries, undefined, { signal });
+    // Only a pre-response reset/refusal can switch to a new host. There is
+    // no Retry-After to honor on a connection that received no response.
+    const waitMs = (policy.backoffMs ?? (differentHost ? 250 : 1000)) * retries;
+    trace({
+      stage: "retry",
+      attempt: retries,
+      reason,
+      offset: delivered,
+      waitMs,
+    });
+    await delay(waitMs, undefined, { signal });
     return true;
   }
   async function chain(offset: number | null): Promise<Response> {
     let u = initial;
+    if (offset === null) started = performance.now();
     const visited = new Set<string>();
     for (let hop = 0; hop <= 3; hop++) {
       signal.throwIfAborted();
@@ -295,7 +337,10 @@ export async function download(
                 "备用媒体连接近期连续失败",
                 (budget.used + 1) * 1000,
               );
-            if (backup.href !== initial.href && (await retry("MEDIA_BACKUP"))) {
+            if (
+              backup.href !== initial.href &&
+              (await retry("MEDIA_BACKUP", backup.hostname !== u.hostname))
+            ) {
               initial = backup;
               firstConnection = "backup";
               return chain(null);
@@ -307,7 +352,6 @@ export async function download(
       } finally {
         clearTimeout(timer);
       }
-      if (endpoint && r.status === 200) history?.note(u.hostname, true);
       trace({
         ...fields,
         status: r.status,
@@ -457,6 +501,17 @@ export async function download(
           if (!chunk.length) continue;
           if (length && delivered + chunk.length > length)
             throw new Fault(424, "MEDIA_LENGTH", "媒体长度不一致");
+          // Credit the supplied URL only after an actual payload, including
+          // any validated redirects. Never promote the temporary final host.
+          if (!delivered && !signal.aborted) {
+            const ms = Math.round(performance.now() - started);
+            history?.note(initial.hostname, true, ms);
+            trace({
+              stage: "first-byte",
+              host: hash(initial.hostname).slice(0, 12),
+              ms,
+            });
+          }
           if (validator)
             tail =
               chunk.length >= overlap

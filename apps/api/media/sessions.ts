@@ -184,7 +184,13 @@ export class Sessions {
     const details = await this.source.detail(show);
     const ep = details.episodes.find((e) => e.id === id && e.available);
     if (!ep) throw unavailable();
-    const rows = await this.source.resolve(show, ep).catch((e) => {
+    // Only start() can supply the same visitor's failed session for this episode.
+    const failedPair =
+      !!failed &&
+      lostEndpoints(failed.failure?.errorCode) &&
+      !failed.job.media.recovery &&
+      failed.job.retryBudget.used < 2;
+    const rows = await this.source.resolve(show, ep, failedPair).catch((e) => {
       if (failed && e instanceof Fault && e.code === "SOURCE_NETWORK") {
         // A failed refresh may only reuse a representation already listed
         // for this visitor and episode. Never fall back after a denial.
