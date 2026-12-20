@@ -11,8 +11,24 @@
 | [lfkdsk/hongguo-webos](https://github.com/lfkdsk/hongguo-webos/blob/027490a41919494d9b9b7ff56efc521cfac95076/service/server.js#L262-L285) · [媒体读取](https://github.com/lfkdsk/hongguo-webos/blob/027490a41919494d9b9b7ff56efc521cfac95076/service/server.js#L305-L324) | 已落盘或准备中的分集复用，未缓存时顺序尝试返回的地址。 | 避免重复工作，保留版本、有效期、访问权限和完整性校验。已有缓存无法覆盖新集。 |
 | [frostming/dsh-hongguo](https://github.com/frostming/dsh-hongguo/blob/9c4823d496cef2d49928919a6511fb1a65317e4b/index.js#L293-L307) · [独立备用源](https://github.com/frostming/dsh-hongguo/blob/9c4823d496cef2d49928919a6511fb1a65317e4b/index.js#L707-L739) | 主源有限次数退避，明确的 4xx 停止。另一个独立源有自己的镜像选择。 | 换同一轨道的临时 URL、换独立内容源、换网络出口是三件事。当前不接入未知镜像或其他站点。 |
 | [skydeadpeng/hongguo-android-cast](https://github.com/skydeadpeng/hongguo-android-cast/blob/bb5120703da0f2d5d6a970cc1012e7f9e02de846/android/app/src/main/java/io/github/jackotom/hongguo/android/RegisteredPlaybackModel.java#L839-L857) | 在取播放模型的网络层处理双栈地址选择，考虑仅有 IPv4 的设备。 | 若取源成功而媒体报错，先核实媒体侧的网络表现。该代码无法证明本站是 IPv6 问题。 |
+| [beilunyang/openhongguo v0.4.1](https://github.com/beilunyang/openhongguo/tree/cac5dbc0e1150c0f93e309d8de68bb483f50f499) · [分层对照](#openhongguo) | SDK 提供播放模型，命令行客户端预取下一集的模型，临近过期时再取，处理媒体失败时最多再试一个同文件备用地址。 | 可用于识别地址到期及判断备用字段是否有用。没有证据表明更换 SDK 就能让当前出口连通媒体主机。 |
 
 [sunnysky123 的空响应报告](https://github.com/sunnysky123/hongguo-web/issues/44)和 [openhongguo 的播放模型报告](https://github.com/beilunyang/openhongguo/issues/2)描述的是能搜到剧却取不到播放信息。与成功解析轨道后还未收到媒体响应头就断开的情况分开处理。以上只比较实现和公开反馈，未安装第三方程序，未引用其运行凭据，也不能推断其生产成功率。
+
+## openhongguo
+
+核对版本为 [v0.4.1 的源码](https://github.com/beilunyang/openhongguo/commit/cac5dbc0e1150c0f93e309d8de68bb483f50f499)。以下按取源、切集、媒体读取分别比较。此次只审阅代码和测试用例，未安装 SDK 或运行其客户端。
+
+| 阶段 | 源码行为 | 对本项目的意义 |
+|---|---|---|
+| 获取播放模型 | [ResolvePlayback](https://github.com/beilunyang/openhongguo/blob/cac5dbc0e1150c0f93e309d8de68bb483f50f499/sdk/media.go#L63-L99) 对特定取源失败提供兼容接口，包括接口返回 404 或 405。[错误分类](https://github.com/beilunyang/openhongguo/blob/cac5dbc0e1150c0f93e309d8de68bb483f50f499/sdk/errors.go#L141-L159)和[退避策略](https://github.com/beilunyang/openhongguo/blob/cac5dbc0e1150c0f93e309d8de68bb483f50f499/sdk/client.go#L128-L165)决定是否原样重试。 | 适合单独评估取源错误。取到地址后连接媒体主机被拒绝，发生在另一个阶段。 |
+| 选择主备地址 | [解析字段](https://github.com/beilunyang/openhongguo/blob/cac5dbc0e1150c0f93e309d8de68bb483f50f499/internal/protocol/parse.go#L909-L914)包括 `main_url`、`backup_url`、`backup_url_1`、`backup_url_2`。[选择逻辑](https://github.com/beilunyang/openhongguo/blob/cac5dbc0e1150c0f93e309d8de68bb483f50f499/internal/protocol/parse.go#L957-L968)仅保留第一个有效地址和第一个与它不同的备用地址。 | 四个候选字段最多产生一主一备。两个不同 URL 也可能指向同一主机。 |
+| 切集与过期 | [命令行预取](https://github.com/beilunyang/openhongguo/blob/cac5dbc0e1150c0f93e309d8de68bb483f50f499/internal/cliapp/play.go#L191-L237)复用下一集的播放模型。模型提供有效的 [ExpiresAt](https://github.com/beilunyang/openhongguo/blob/cac5dbc0e1150c0f93e309d8de68bb483f50f499/sdk/model/media.go#L18-L19) 且距失效不足一分钟时，使用前重新取一次。解析器读取[分集外层](https://github.com/beilunyang/openhongguo/blob/cac5dbc0e1150c0f93e309d8de68bb483f50f499/internal/protocol/parse.go#L781-L792)和[模型内层](https://github.com/beilunyang/openhongguo/blob/cac5dbc0e1150c0f93e309d8de68bb483f50f499/internal/protocol/parse.go#L844-L850)的过期字段。 | 本项目的[取源结果缓存](../apps/api/catalog/index.ts)为 5 分钟。元数据到期只影响临时地址，不能直接用它判断本地媒体文件是否换版。 |
+| 媒体读取 | [命令行 withBackup](https://github.com/beilunyang/openhongguo/blob/cac5dbc0e1150c0f93e309d8de68bb483f50f499/internal/cliapp/play.go#L306-L316)在适用错误下再试一次备用地址。取消和主动停止不触发换址。[模拟测试](https://github.com/beilunyang/openhongguo/blob/cac5dbc0e1150c0f93e309d8de68bb483f50f499/internal/cliapp/app_test.go#L998-L1013)分别覆盖失败和关闭播放器。 | 不能把 SDK 的接口重试次数直接算作媒体连接次数。保留现有重试预算、权限拒绝、限流和内容版本校验。 |
+
+**与现有片源的核对。** 对上一轮未出画的 6 集，通过本项目当前取源接口重新读取元数据。共返回 30 条原始轨道，均有两个不同且符合地址规则的主备 URL，未见编号备用字段。6 集都有分集层的 `expire_time` 和模型层的 `url_expire`，按 Unix 秒解释时均约为取样后 6 小时。这个值是声明的有效期，未实测自然失效。不同接口、时间及分集的返回可能不同。
+
+**结论。** 暂不替换取源 SDK。原故障窗口内已取得播放信息，主要错误是收到媒体响应头之前连接被重置或拒绝。新取样未提供额外媒体主机，也没有接近过期的迹象。优先对照受控网络上的实际媒体读取。若以后出现长暂停后地址失效，先核对模型过期字段和本地缓存时限，再决定是否提前刷新。
 
 ## 十分钟日志检查
 
