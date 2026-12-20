@@ -13,6 +13,8 @@ import fs from "node:fs";
 import { cloudflareVisitor } from "./cloudflare.ts";
 import { production, type Source, type Input } from "./catalog/index.ts";
 import { Store, range, type Open } from "./media/store.ts";
+import { Diagnostics } from "./media/diagnostics.ts";
+import { fleet } from "./media/nodes.ts";
 import { Sessions } from "./media/sessions.ts";
 import {
   bad,
@@ -81,7 +83,9 @@ export function server(o: Options = {}) {
   const level = process.env.LOG_LEVEL || "info";
   if (!["warn", "info", "silent"].includes(level))
     throw Error("无效配置 LOG_LEVEL");
+  const diagnostics = new Diagnostics();
   const log = (v: Record<string, unknown>) => {
+    diagnostics.observe(v);
     if (
       o.log &&
       level !== "silent" &&
@@ -168,6 +172,7 @@ export function server(o: Options = {}) {
     } catch {}
     log({
       event: "metrics",
+      recent: diagnostics.snapshot(),
       ready,
       cpu: Math.round((usage.user + usage.system) / (10 * (now - sampleTime))),
       memory: process.memoryUsage().rss,
@@ -238,7 +243,17 @@ export function server(o: Options = {}) {
     const host = r.headers.host?.toLowerCase();
     const viaCloudflare = !!domain && r.hostname.toLowerCase() === domain;
     if (address === "/health") {
-      if (viaCloudflare) throw unavailable();
+      if (viaCloudflare || (o.publicIp && r.hostname === o.publicIp))
+        throw unavailable();
+      // The host probe arrives through Docker's loopback port mapping.
+      // Public reverse proxies do not expose /health.
+      if (
+        r.hostname === "127.0.0.1" &&
+        !o.secret &&
+        !r.headers["x-real-ip"] &&
+        !r.headers["x-forwarded-for"]
+      )
+        return;
       if (["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(r.ip)) return;
     }
     const publicTLS = viaCloudflare || (!!o.publicIp && host === o.publicIp);
@@ -323,9 +338,25 @@ export function server(o: Options = {}) {
       throttle(rateKey, state || r.method === "DELETE" ? "state" : "api");
     }
   });
-  app.get("/health", async (_, reply) => {
+  app.get("/health", async (r, reply) => {
     refresh();
-    return reply.code(ready ? 200 : 503).send({ ready });
+    const local =
+      r.hostname === "127.0.0.1" &&
+      !o.secret &&
+      !r.headers["x-real-ip"] &&
+      !r.headers["x-forwarded-for"];
+    const stats =
+      local && r.headers["x-hongguo-monitor"] === "1"
+        ? {
+            recent: diagnostics.snapshot(),
+            active: sessions.count,
+            downloads: store.load.length,
+            pressure: store.pressure,
+            hkBudget: fleet?.quota,
+            bidirectional: fleet?.double,
+          }
+        : {};
+    return reply.code(ready ? 200 : 503).send({ ready, ...stats });
   });
   app.get(prefix + "/instance", async () => ({ instance: sessions.instance }));
   app.get(prefix + "/catalog", async (r) => {
@@ -481,6 +512,20 @@ export function server(o: Options = {}) {
       sessions.fail(s, e, r.id, "stream", undefined, seq);
       throw e;
     }
+  });
+  app.addHook("onSend", async (r, reply, body) => {
+    // Never cache a new visitor cookie, errors, HTML or unversioned media.
+    if (
+      !o.secret &&
+      reply.statusCode === 200 &&
+      !reply.hasHeader("set-cookie") &&
+      (r.method === "GET" || r.method === "HEAD") &&
+      /^\/(?:hevc\/[0-9a-f]{20}\/(?:(?:worker|player|native)\.mjs|vendor\/hevc-decode\.wasm)|assets\/[\w-]+-[\w-]{8,}\.(?:js|css))$/.test(
+        r.url,
+      )
+    )
+      reply.header("Cache-Control", "private, max-age=31536000, immutable");
+    return body;
   });
   app.get("/", async (r, reply) => reply.sendFile("index.html"));
   app.register(serve, {

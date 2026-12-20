@@ -258,3 +258,42 @@ test("only public cover images without a new cookie allow private browser cachin
     assert.equal(api.headers["cache-control"], "private, no-store");
   }
 });
+
+test("versioned modules cache only for an existing viewer, local diagnostics stay private", async (t) => {
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const root = mkdtempSync(join(tmpdir(), "hg-version-"));
+  const dir = "hevc/9eaebd418de7a2473c9f";
+  mkdirSync(join(root, dir), { recursive: true });
+  writeFileSync(join(root, dir, "player.mjs"), "export {}");
+  const { app } = server({ root, webRoot: root, publicIp: host });
+  t.after(async () => {
+    await app.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const url = "/" + dir + "/player.mjs";
+  const a = await app.inject({ headers, url });
+  assert.equal(a.headers["cache-control"], "private, no-store");
+  const [v] = a.cookies;
+  const cookies = { [v.name]: v.value };
+  const b = await app.inject({ headers, cookies, url });
+  assert.equal(
+    b.headers["cache-control"],
+    "private, max-age=31536000, immutable",
+  );
+  const absent = await app.inject({
+    headers,
+    cookies,
+    url: "/" + dir + "/worker.mjs",
+  });
+  assert.equal(absent.statusCode, 404);
+  assert.equal(absent.headers["cache-control"], "private, no-store");
+  const health = async (h: Record<string, string>) =>
+    app.inject({ url: "/health", headers: { ...h, "x-hongguo-monitor": "1" } });
+  assert.equal((await health(headers)).statusCode, 404);
+  assert.ok((await health({ host: "127.0.0.1:3100" })).json().recent);
+  assert.equal(
+    (await health({ host: "127.0.0.1", "x-real-ip": "192.0.2.3" })).json()
+      .recent,
+    undefined,
+  );
+});

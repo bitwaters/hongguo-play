@@ -211,3 +211,77 @@ test("V2.1 a broken body releases the pinned route for guarded resume", async ()
   await (await driver(j, { used: 1 })).text();
   assert.deepEqual(seen, ["hk", "sh"]);
 });
+
+test("V2.2 abandoned redirects cannot delay fallback or publish late data", async () => {
+  const late = Promise.withResolvers<Response>();
+  const seen: Route[] = [];
+  let cancelled = false;
+  const j = make(async (role) => {
+    seen.push(role);
+    if (role === "hk") return late.promise;
+    return new Response("new");
+  }, 35);
+  const bailout = setTimeout(
+    () => late.reject(Error("late task blocked fallback")),
+    600,
+  );
+  try {
+    const r = await driver(j);
+    assert.equal(await r.text(), "new");
+    assert.deepEqual(seen, ["hk", "sh"]);
+    late.resolve(
+      new Response(
+        new ReadableStream({
+          cancel() {
+            cancelled = true;
+          },
+        }),
+      ),
+    );
+    await new Promise((r) => setImmediate(r));
+    assert.equal(cancelled, true);
+  } finally {
+    clearTimeout(bailout);
+  }
+});
+test("V2.2 cancels a blocked first body and never retries parent cancellation", async () => {
+  let closed = false;
+  const calls: Route[] = [];
+  const j = make(async (role) => {
+    calls.push(role);
+    if (role === "hk")
+      return new Response(
+        new ReadableStream({
+          cancel() {
+            closed = true;
+          },
+        }),
+      );
+    return new Response("new");
+  }, 35);
+  assert.equal(await (await driver(j)).text(), "new");
+  assert.equal(closed, true);
+  const ctrl = new AbortController();
+  const hanging = make(async (role) => {
+    calls.push(role);
+    return new Promise(() => {});
+  }, 200);
+  const pending = driver(hanging, { used: 0 }, ctrl);
+  ctrl.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  assert.deepEqual(calls, ["hk", "sh", "hk"]);
+});
+test("V2.2 scheduling adapts to measured latency then expires old samples", () => {
+  const s = new Scheduler();
+  for (let i = 0; i < 3; i++) {
+    s.note("hk", media, 2000, true, 1000 + i);
+    s.note("sh", media, 600, true, 1000 + i);
+  }
+  assert.equal(s.routes(media, false, 2000)[0], "sh");
+  assert.equal(s.firstByteBudget("sh", media, true, 2000), 2100);
+  assert.equal(s.firstByteBudget("hk", media, true, 2000), 3200);
+  assert.equal(s.firstByteBudget("hk", media, false, 2000), 3500);
+  assert.equal(s.routes(media, false, 310000)[0], "hk");
+  s.update("hk", alive("hk"), 310000, 1900);
+  assert.equal(s.routes(media, false, 310100)[0], "sh");
+});

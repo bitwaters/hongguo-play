@@ -3,6 +3,10 @@ Description=Hongguo independent network health sampling
 After=network-online.target tailscaled.service
 [Service]
 DynamicUser=yes
+RuntimeDirectory=hongguo-site
+RuntimeDirectoryMode=0750
+SyslogLevelPrefix=yes
+EnvironmentFile=-/etc/hongguo-alerts.env
 ExecStart=/usr/bin/python3 -IBu /opt/hongguo-origin/ops/origin/monitor.py %i
 NoNewPrivileges=yes
 PrivateTmp=yes

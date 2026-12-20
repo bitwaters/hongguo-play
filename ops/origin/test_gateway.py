@@ -50,6 +50,19 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         w.write(line+b"\r\nHost: test\r\n\r\n")
         return r,w
 
+    def test_meter_preserves_old_totals_and_resets_only_each_day(self):
+        from gateway import month
+        self.path.write_text(json.dumps({month(): dict(to_sv=1024, from_sv=9),
+                                          "day": dict(date="2001-12-01",to_sv=500,from_sv=7)}))
+        meter=Traffic(self.path)
+        meter.add("from_sv", 8)
+        meter.add("to_sv", 6)
+        meter.save()
+        reloaded=Traffic(self.path)
+        self.assertEqual(reloaded.current(),dict(to_sv=1030,from_sv=17))
+        self.assertEqual(reloaded.today()["from_sv"],8)
+        self.assertEqual(reloaded.today()["to_sv"],6)
+
     async def test_deny(self):
         r,w=await self.request(b"CONNECT localhost:443 HTTP/1.1")
         self.assertIn(b"403",await r.read())

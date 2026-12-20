@@ -22,6 +22,7 @@ const episodes = Array.from({ length: 102 }, (_, i) => ({
   id: "e" + i,
   available: true,
 }));
+const legacy = process.env.CAPACITY_LEGACY === "1";
 const stats = {};
 const source = {
   async list() {
@@ -133,7 +134,19 @@ async function group(cookies, mode, count, hit) {
     await Promise.all(Array.from({ length: count }, (_, i) => play(i)));
     sample();
     const ms = Math.round(performance.now() - start);
-    if (count === 5 && mixed) {
+    if (count === 5 && mixed && !legacy) {
+      const sixth = await post("/playbacks", cookies[5], {
+        seriesId: show,
+        episodeId: "e0",
+        ability,
+        quality: 720,
+      });
+      assert.equal(sixth.status, 200);
+      ids.push([await sixth.json(), cookies[5]]);
+      await Promise.all(ids.map(([p, cookie]) => read(p, cookie)));
+      stats.limitCheck = "sixth admitted and all six returned 206";
+    }
+    if (legacy && count === 5 && mixed) {
       const extra = { seriesId: show, episodeId: "e0", ability, quality: 720 };
       const deny = await post("/playbacks", cookies[5], extra);
       assert.equal(deny.status, 429);
@@ -199,7 +212,11 @@ try {
     cookies.push(r.headers.get("set-cookie").split(";")[0]);
   }
   for (const count of [1, 5, 10, 30, 50, 100]) {
-    sessions.limit = count;
+    if (legacy) sessions.limit = count;
+    else {
+      assert.equal(sessions.limit, Infinity);
+      assert.equal(store.limit, Infinity);
+    }
     for (const mode of ["shared", "distinct", "mixed"]) {
       await group(cookies, mode, count, false);
       await group(cookies, mode, count, true);

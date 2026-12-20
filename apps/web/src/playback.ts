@@ -11,6 +11,18 @@ import type {
 import { side } from "../../../packages/contracts/index.ts";
 import { api, ApiError, claim, library, prefs, save, type Owner } from "./data";
 
+function playerAsset(name: "native" | "player") {
+  const version = document.querySelector<HTMLMetaElement>(
+    'meta[name="player-version"]',
+  )?.content;
+  return (
+    "/hevc/" +
+    (version && /^[a-f0-9]{20}$/.test(version) ? version + "/" : "") +
+    name +
+    ".mjs"
+  );
+}
+
 export function capabilities(v: HTMLVideoElement, samples: number[]): Ability {
   const can = (codec: string) =>
     !!v.canPlayType('video/mp4; codecs="' + codec + '"');
@@ -449,7 +461,7 @@ export function engine(
         ) &&
         MediaSource.isTypeSupported('audio/mp4; codecs="mp4a.40.2"')
       ) {
-        const source = "/hevc/native.mjs";
+        const source = playerAsset("native");
         const onNativeError = (error: {
           kind?: string;
           http?: number;
@@ -484,7 +496,7 @@ export function engine(
       } else playNative();
       return;
     }
-    const source = "/hevc/player.mjs";
+    const source = playerAsset("player");
     import(/* @vite-ignore */ source)
       .then((mod) => {
         if (!valid()) return;
@@ -838,6 +850,13 @@ export function engine(
       nextWarm.release();
       warmRev++;
     }
+    // Only overlap the small control module with track resolution. The
+    // worker and decoder remain lazy until a software track is confirmed.
+    const supported = capabilities(v, samples);
+    if (supported.soft && !supported.hevc) {
+      const source = playerAsset("player");
+      void import(/* @vite-ignore */ source).catch(() => {});
+    }
     try {
       const p = await api<Playback>(
         "playbacks",
@@ -846,7 +865,7 @@ export function engine(
           seriesId: current.meta.id,
           episodeId: ep.id,
           quality: selected,
-          ability: capabilities(v, samples),
+          ability: supported,
           previous,
           prewarmId: use,
           retryCount: retries || undefined,

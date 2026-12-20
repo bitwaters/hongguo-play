@@ -18,13 +18,14 @@ type Health = {
   from_sv: number;
   month: string;
 };
-type Reading = Health & { at: number; relaySince: number };
+type Reading = Health & { at: number; relaySince: number; rtt?: number };
 type Outcome = {
   ms: number;
   failures: number;
   until: number;
   loss: number;
   throughput?: number;
+  samples: number;
 };
 export type Send = (
   route: Route,
@@ -91,7 +92,7 @@ export class Scheduler {
     this.quota = gb * 1e9;
     this.double = bidirectional;
   }
-  update(role: Remote, h: Health, now = Date.now()) {
+  update(role: Remote, h: Health, now = Date.now(), probeMs?: number) {
     if (
       h.role !== role ||
       ![h.active, h.limit, h.mbps, h.cap, h.to_sv, h.from_sv].every(
@@ -105,7 +106,15 @@ export class Scheduler {
     else if (this.probes.get(role) === "offline")
       this.probes.set(role, "probing");
     else this.probes.delete(role);
+    const prev = this.readings.get(role);
+    const rtt =
+      probeMs === undefined
+        ? undefined
+        : prev?.rtt && now - prev.at < 40000
+          ? prev.rtt * 0.7 + probeMs * 0.3
+          : probeMs;
     this.readings.set(role, {
+      rtt,
       ...h,
       at: now,
       relaySince:
@@ -113,8 +122,9 @@ export class Scheduler {
     });
   }
   usage() {
-    const bytes = this.readings.get("hk")?.to_sv ?? 0;
-    return (bytes * (this.double ? 2 : 1)) / this.quota;
+    const h = this.readings.get("hk");
+    if (!h) return 0;
+    return (h.to_sv + (this.double ? h.to_sv + 2 * h.from_sv : 0)) / this.quota;
   }
   routes(host: string, warm = false, now = Date.now()): Route[] {
     const remote = /^v(?:26|5)-/.test(host);
@@ -128,13 +138,24 @@ export class Scheduler {
         if (state === "suspect" || state === "probing") n += 350;
         if (h?.path === "relay")
           n += h.relaySince && now - h.relaySince > 30000 ? 350 : 150;
+        // A probe measures the path to the gateway. Video timings below
+        // also include TLS, the CDN and redirects. Never use a slot count.
+        if (h?.rtt) n += Math.max(0, Math.min(140, (h.rtt - 450) / 7));
+        if (h && h.active && h.mbps > 0)
+          n += Math.min(95, (35 * h.active) / h.mbps);
         // Prefer other paths for speculation on the slow physical uplink.
         if (warm && role === "sh") n += 200;
       }
       const s = this.history.get(role + ":" + host);
       if (s && s.until > now) {
         n += s.loss * 200 + Math.min(3, s.failures) * 220;
-        if (s.ms > 2200) n += 150;
+        if (!s.failures) {
+          // Once several samples agree, a faster backup can outrank
+          // the initial preference even if both paths are healthy.
+          const confidence = Math.min(1, s.samples / 3);
+          n += Math.max(-95, Math.min(180, (s.ms - 1300) / 8)) * confidence;
+          if (s.ms > 2200) n += 110;
+        }
         if (s.throughput) n += Math.min(220, 160 / s.throughput);
       }
       return n;
@@ -142,6 +163,18 @@ export class Scheduler {
     return plan
       .filter((r) => Number.isFinite(score(r)))
       .sort((a, b) => score(a) - score(b));
+  }
+  firstByteBudget(
+    role: Route,
+    host: string,
+    backup: boolean,
+    now = Date.now(),
+  ) {
+    if (!backup) return 3500;
+    const s = this.history.get(role + ":" + host);
+    if (!s || s.until <= now || s.failures || s.samples < 3)
+      return role === "sv" ? 3000 : 2600;
+    return Math.round(Math.min(3200, Math.max(2100, s.ms * 1.6 + 400)));
   }
   note(role: Route, host: string, ms: number, ok: boolean, now = Date.now()) {
     const key = role + ":" + host,
@@ -152,6 +185,7 @@ export class Scheduler {
       this.history.delete(this.history.keys().next().value!);
     this.history.set(key, {
       ms: fresh && ok && !old.failures ? old.ms * 0.6 + ms * 0.4 : ms,
+      samples: ok ? (fresh ? old.samples : 0) + 1 : 0,
       failures: ok ? 0 : (fresh ? old.failures : 0) + 1,
       until: now + (ok ? 300000 : 90000),
       loss: (fresh ? old.loss * 0.65 : 0) + (ok ? 0 : 0.35),
@@ -170,7 +204,11 @@ export class Scheduler {
 export function originAgent(uri: string) {
   return new ProxyAgent({
     uri,
-    pipelining: 0,
+    // One request per socket at a time. Reuse an authenticated tunnel
+    // briefly within the same origin, below the gateway idle timeout.
+    pipelining: 1,
+    keepAliveTimeout: 10000,
+    keepAliveMaxTimeout: 15000,
     proxyTls: { timeout: 2200 },
     requestTls: { timeout: 3000 },
   });
@@ -199,6 +237,7 @@ class Fleet extends Scheduler {
   }
   async poll(role: Remote) {
     const previous = this.state(role);
+    const oldMode = this.readings.get(role)?.unlimited;
     const start = performance.now();
     try {
       const r = await fetch(this.urls[role] + "/health", {
@@ -206,14 +245,23 @@ class Fleet extends Scheduler {
         signal: AbortSignal.timeout(2200),
       });
       if (!r.ok) throw Error();
-      this.update(role, (await r.json()) as Health);
+      this.update(
+        role,
+        (await r.json()) as Health,
+        Date.now(),
+        performance.now() - start,
+      );
     } catch {
       this.miss(role);
     }
     const current = this.state(role);
     const h = this.readings.get(role);
     const level = [95, 85, 70].find((x) => this.usage() * 100 >= x) ?? 0;
-    if (current !== previous || (role === "hk" && level !== this.level)) {
+    if (
+      current !== previous ||
+      oldMode !== h?.unlimited ||
+      (role === "hk" && level !== this.level)
+    ) {
       console.info(
         JSON.stringify({
           event: "origin_health",
@@ -247,10 +295,15 @@ function transient(e: unknown) {
   );
 }
 
-async function firstChunk(response: Response) {
+async function firstChunk(response: Response, signal: AbortSignal) {
   if (response.status !== 200 || !response.body) return response;
   const reader = response.body.getReader();
-  const first = await reader.read();
+  const cancel = () => void reader.cancel(signal.reason).catch(() => {});
+  signal.addEventListener("abort", cancel, { once: true });
+  const first = await reader
+    .read()
+    .finally(() => signal.removeEventListener("abort", cancel));
+  signal.throwIfAborted();
   if (first.done) throw new Fault(502, "MEDIA_SHORT", "媒体传输不完整");
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -281,14 +334,14 @@ export class Journey {
   private readonly send: Send;
   private readonly warm: boolean;
   private readonly trace: Trace;
-  private readonly perTry: number;
+  private readonly perTry?: number;
   constructor(
     scheduler: Scheduler,
     send: Send,
     warm: boolean,
     trace: Trace,
-    total = 9000,
-    perTry = 3800,
+    total = 8200,
+    perTry?: number,
   ) {
     this.scheduler = scheduler;
     this.send = send;
@@ -350,25 +403,45 @@ export class Journey {
         budget.used++;
       }
       const ctrl = new AbortController();
+      const signal = AbortSignal.any([parent, ctrl.signal]);
+      const canSwitch =
+        budget.used < 2 && (index + 1 < routes.length || hasBackup);
+      const budgetMs = Math.min(
+        remaining,
+        this.perTry ?? this.scheduler.firstByteBudget(route, host, canSwitch),
+      );
       const timeout = setTimeout(
         () =>
           ctrl.abort(new Fault(504, "MEDIA_CONNECT_TIMEOUT", "媒体连接超时")),
-        Math.min(this.perTry, remaining),
+        budgetMs,
       );
       let terminal = false;
+      // Aborting a TLS handshake can complete late. Bound the caller's
+      // wait as well, and prevent abandoned redirects from starting a hop.
+      const cutoff = Promise.withResolvers<never>();
+      const stop = () => cutoff.reject(signal.reason);
+      signal.addEventListener("abort", stop, { once: true });
       try {
-        const response = await work(async (url, init) => {
+        const attempt = work(async (url, init) => {
+          signal.throwIfAborted();
           const r = await this.send(route, url, {
             ...init,
-            signal: AbortSignal.any([ctrl.signal, init.signal ?? parent]),
+            signal: init.signal
+              ? AbortSignal.any([signal, init.signal])
+              : signal,
           });
+          if (signal.aborted) {
+            void r.body?.cancel().catch(() => {});
+            throw signal.reason;
+          }
           terminal =
             (r.status !== 200 &&
               ![301, 302, 303, 307, 308].includes(r.status)) ||
             r.headers.has("retry-after");
           return r;
-        });
-        const ready = await firstChunk(response);
+        }).then((r) => firstChunk(r, signal));
+        const ready = await Promise.race([attempt, cutoff.promise]);
+        signal.throwIfAborted();
         this.pinned = route;
         this.started = performance.now();
         this.bytes = 0;
@@ -379,6 +452,7 @@ export class Journey {
           route,
           host: hash(host).slice(0, 12),
           ms,
+          budgetMs: Math.round(budgetMs),
           status: ready.status,
         });
         return ready;
@@ -396,10 +470,12 @@ export class Journey {
           route,
           host: hash(host).slice(0, 12),
           ms,
+          budgetMs: Math.round(budgetMs),
           code: ctrl.signal.aborted ? "TIMEOUT" : "NETWORK",
         });
         ctrl.abort();
       } finally {
+        signal.removeEventListener("abort", stop);
         clearTimeout(timeout);
       }
     }
