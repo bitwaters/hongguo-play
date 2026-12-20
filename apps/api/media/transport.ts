@@ -474,7 +474,15 @@ export async function download(
       return r;
     }
   }
-  const response = await open(null);
+  const finish = () => {
+    journey?.finish();
+    signal.removeEventListener("abort", finish);
+  };
+  signal.addEventListener("abort", finish, { once: true });
+  const response = await open(null).catch((error) => {
+    finish();
+    throw error;
+  });
   validator = strongTag(response);
   const size = Number(response.headers.get("content-length"));
   if (Number.isSafeInteger(size) && size > 0) length = size;
@@ -535,6 +543,7 @@ export async function download(
             continue;
           }
           if (result.done) {
+            finish();
             controller.close();
             return;
           }

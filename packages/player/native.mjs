@@ -76,12 +76,22 @@ export async function attachNative(v, url, signal, report) {
   signal.throwIfAborted();
   const pages = new MediaPages(url, signal),
     options = { signal };
-  let objectURL,
+  let source,
+    objectURL,
     stopped = false;
   function dispose() {
     stopped = true;
     pages.pages.clear();
     pages.cancelPending();
+    // Release both native tracks before the next episode allocates
+    // a new MediaSource. An in-flight append can already be detached.
+    if (source && source.readyState !== "closed") {
+      for (const buffer of Array.from(source.sourceBuffers)) {
+        try {
+          source.removeSourceBuffer(buffer);
+        } catch {}
+      }
+    }
     if (objectURL) URL.revokeObjectURL(objectURL);
     objectURL = null;
   }
@@ -116,7 +126,7 @@ export async function attachNative(v, url, signal, report) {
     // A container unsupported by the remuxer may still play via direct src.
     return false;
   }
-  const source = new MediaSource();
+  source = new MediaSource();
   function failure(err) {
     if (stopped) return;
     dispose();

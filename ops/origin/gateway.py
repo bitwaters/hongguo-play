@@ -66,7 +66,13 @@ class Traffic:
     def today(self):
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
         if self.data.get("day", {}).get("date") != stamp:
+            previous = self.data.get("day")
+            if previous and previous["date"] < stamp:
+                archive = self.data.setdefault("history", {})
+                archive[previous["date"]] = previous
+                self.data["history"] = {k: archive[k] for k in sorted(archive)[-7:]}
             self.data["day"] = dict(date=stamp, to_sv=0, from_sv=0)
+            self.dirty = True
         return self.data["day"]
 
     def add(self, key, n):
@@ -108,7 +114,8 @@ class Gateway:
             self.last = now, n
         return dict(role=self.role, path=link_state(), active=self.active, limit=0, unlimited=True,
                     opened=self.opened, failed=self.failed, interrupted=self.interrupted,
-                    mbps=self.speed, cap=0, month=month(), day=self.traffic.today(), **self.traffic.current())
+                    mbps=self.speed, cap=0, month=month(), day=self.traffic.today(),
+                    history=list(self.traffic.data.get("history", {}).values()), **self.traffic.current())
 
     async def pipe(self, reader, writer, key):
         while True:

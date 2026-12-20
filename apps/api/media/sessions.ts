@@ -33,6 +33,7 @@ export type Session = {
 type Warm = {
   id: string;
   parent: Session;
+  nextEpisode: boolean;
   job: Job;
   ep: string;
   expires: number;
@@ -40,6 +41,14 @@ type Warm = {
 export class Sessions {
   instance = randomUUID();
   active = new Map<string, Session>();
+  readonly warmStats = {
+    requested: 0,
+    ready: 0,
+    failed: 0,
+    adopted: 0,
+    cancelled: 0,
+    cached: 0,
+  };
   warming = new Map<string, Warm>();
   store: Store;
   source: Source;
@@ -349,6 +358,7 @@ export class Sessions {
         failure: null,
       };
       this.active.set(s.id, s);
+      if (warm?.nextEpisode && warm.job === job) this.warmStats.adopted++;
       if (warm) this.drop(warm.id);
       if (prior) this.release(prior);
       job.ready.promise.then(
@@ -437,6 +447,7 @@ export class Sessions {
         true,
         s.request,
         downshift ? s.job.retryBudget.used : 0,
+        !downshift,
       );
     } catch {
       return { state: "skipped" };
@@ -448,8 +459,20 @@ export class Sessions {
       job,
       ep: input.episodeId,
       parent: s,
+      nextEpisode: !downshift,
       expires: Math.min(s.expires, Date.now() + 30000),
     });
+    if (!downshift) {
+      this.warmStats.requested++;
+      if (job.cacheHit) this.warmStats.cached++;
+      job.ready.promise.then(
+        () => this.warmStats.ready++,
+        () => {
+          if (job.abort.signal.aborted) this.warmStats.cancelled++;
+          else this.warmStats.failed++;
+        },
+      );
+    }
     job.ready.promise.catch(() => this.drop(id));
     if (downshift) {
       // Keep the active playback untouched until the candidate can actually

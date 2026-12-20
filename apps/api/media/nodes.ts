@@ -78,6 +78,43 @@ export async function tunnelRequest(
 export class Scheduler {
   readings = new Map<Remote, Reading>();
   history = new Map<string, Outcome>();
+  // Count actual requests here, including connection setup. Gateway active
+  // also includes idle keep-alive tunnels and is sampled less frequently.
+  readonly downloads: Record<Route, number> = { sv: 0, hk: 0, sh: 0 };
+  private traffic = new Map<Route, { second: number; bytes: number }[]>();
+  account(role: Route, n: number, now = performance.now()) {
+    const buckets = this.traffic.get(role) ?? [];
+    const second = Math.floor(now / 1000);
+    let last = buckets.at(-1);
+    if (!last || last.second !== second) {
+      last = { second, bytes: 0 };
+      buckets.push(last);
+      if (buckets.length > 15) buckets.shift();
+      this.traffic.set(role, buckets);
+    }
+    last.bytes += n;
+  }
+  rates(now = performance.now()) {
+    const earliest = Math.floor(now / 1000) - 14;
+    const rate = (role: Route) =>
+      Math.round(
+        ((this.traffic.get(role) ?? []).reduce(
+          (sum, x) => sum + (x.second >= earliest ? x.bytes : 0),
+          0,
+        ) *
+          0.008) /
+          15,
+      ) / 1000;
+    return { sv: rate("sv"), hk: rate("hk"), sh: rate("sh") };
+  }
+  reserve(role: Route) {
+    this.downloads[role]++;
+    let held = true;
+    return () => {
+      if (held) this.downloads[role]--;
+      held = false;
+    };
+  }
   private probes = new Map<Remote, "suspect" | "offline" | "probing">();
   miss(role: Remote) {
     this.probes.set(role, this.probes.has(role) ? "offline" : "suspect");
@@ -87,10 +124,14 @@ export class Scheduler {
   }
   readonly quota: number;
   readonly double: boolean;
-  constructor(gb = 650, bidirectional = true) {
+  readonly shMbps: number;
+  constructor(gb = 650, bidirectional = true, shMbps = 6) {
+    if (!Number.isFinite(shMbps) || shMbps <= 0)
+      throw Error("Invalid Shanghai link speed");
     if (!Number.isFinite(gb) || gb <= 0) throw Error("Invalid HK quota");
     this.quota = gb * 1e9;
     this.double = bidirectional;
+    this.shMbps = shMbps;
   }
   update(role: Remote, h: Health, now = Date.now(), probeMs?: number) {
     if (
@@ -126,11 +167,28 @@ export class Scheduler {
     if (!h) return 0;
     return (h.to_sv + (this.double ? h.to_sv + 2 * h.from_sv : 0)) / this.quota;
   }
-  routes(host: string, warm = false, now = Date.now()): Route[] {
+  routes(
+    host: string,
+    warm = false,
+    now = Date.now(),
+    tried?: ReadonlySet<Route>,
+  ): Route[] {
     const remote = /^v(?:26|5)-/.test(host);
     const plan: Route[] = remote ? ["hk", "sh", "sv"] : ["sv", "hk", "sh"];
     const score = (role: Route) => {
       let n = plan.indexOf(role) * 100;
+      const concurrent = this.downloads[role];
+      // Soft cost only. A busy route remains usable if alternatives fail.
+      n += Math.min(
+        165,
+        concurrent *
+          (role === "sh"
+            ? Math.min(120, 420 / this.shMbps)
+            : role === "hk"
+              ? 26
+              : 18),
+      );
+      if (tried?.has(role)) n += 210;
       if (role !== "sv") {
         const h = this.readings.get(role);
         const state = this.state(role);
@@ -141,10 +199,27 @@ export class Scheduler {
         // A probe measures the path to the gateway. Video timings below
         // also include TLS, the CDN and redirects. Never use a slot count.
         if (h?.rtt) n += Math.max(0, Math.min(140, (h.rtt - 450) / 7));
-        if (h && h.active && h.mbps > 0)
-          n += Math.min(95, (35 * h.active) / h.mbps);
-        // Prefer other paths for speculation on the slow physical uplink.
-        if (warm && role === "sh") n += 200;
+        if (role === "hk" && h && h.active && h.mbps > 0)
+          n += Math.min(80, (35 * h.active) / h.mbps);
+        if (role === "sh") {
+          const utilization = (h?.mbps ?? 0) / this.shMbps;
+          n += Math.min(
+            90,
+            Math.max(
+              utilization * 85,
+              h?.active && h.mbps ? (35 * h.active) / h.mbps : 0,
+            ),
+          );
+          // Do not penalize the only healthy domestic route twice when
+          // the preferred origin is down or has just timed out.
+          const hk = this.history.get("hk:" + host);
+          if (
+            warm &&
+            this.state("hk") !== "offline" &&
+            !(hk && hk.until > now && hk.failures)
+          )
+            n += 175;
+        }
       }
       const s = this.history.get(role + ":" + host);
       if (s && s.until > now) {
@@ -172,6 +247,21 @@ export class Scheduler {
   ) {
     if (!backup) return 3500;
     const s = this.history.get(role + ":" + host);
+    if (role === "hk") {
+      const link = this.readings.get("hk");
+      // Only tighten a healthy direct path with a viable fallback. Let
+      // proven slower paths finish instead of repeatedly cutting them off.
+      if (!link || (this.state("hk") === "direct" && (link.rtt ?? 0) < 650)) {
+        if (!s || s.until <= now) return 1950;
+        if (s.failures) return 1750;
+        return Math.round(
+          Math.min(
+            3200,
+            Math.max(s.samples >= 3 ? 1600 : 1950, s.ms * 1.45 + 350),
+          ),
+        );
+      }
+    }
     if (!s || s.until <= now || s.failures || s.samples < 3)
       return role === "sv" ? 3000 : 2600;
     return Math.round(Math.min(3200, Math.max(2100, s.ms * 1.6 + 400)));
@@ -221,6 +311,7 @@ class Fleet extends Scheduler {
     super(
       Number(process.env.MEDIA_HK_GB ?? 650),
       process.env.MEDIA_HK_BIDIRECTIONAL !== "0",
+      Number(process.env.MEDIA_SH_MBPS ?? 6),
     );
     if (hk === sh || process.env.https_proxy)
       throw Error("Conflicting media nodes/proxy");
@@ -326,6 +417,12 @@ async function firstChunk(response: Response, signal: AbortSignal) {
 
 export class Journey {
   private pinned?: Route;
+  private release?: () => void;
+  private tried = new Set<Route>();
+  finish() {
+    this.release?.();
+    this.release = undefined;
+  }
   private deadline: number;
   private readonly total: number;
   private started = 0;
@@ -366,11 +463,13 @@ export class Journey {
       route: this.pinned,
       host: hash(host).slice(0, 12),
     });
+    this.finish();
     this.pinned = undefined;
     this.deadline = performance.now() + this.total;
   }
   payload(host: string, n: number) {
     if (!this.pinned) return;
+    this.scheduler.account(this.pinned, n);
     this.bytes += n;
     const ms = performance.now() - this.started;
     if (ms >= 1000 && this.bytes >= 65536) {
@@ -392,7 +491,12 @@ export class Journey {
       const route = this.pinned;
       return work((url, init) => this.send(route, url, init));
     }
-    const routes = this.scheduler.routes(host, this.warm);
+    const routes = this.scheduler.routes(
+      host,
+      this.warm,
+      Date.now(),
+      this.tried,
+    );
     for (const [index, route] of routes.entries()) {
       parent.throwIfAborted();
       const start = performance.now(),
@@ -418,6 +522,7 @@ export class Journey {
       let terminal = false;
       // Aborting a TLS handshake can complete late. Bound the caller's
       // wait as well, and prevent abandoned redirects from starting a hop.
+      const release = this.scheduler.reserve(route);
       const cutoff = Promise.withResolvers<never>();
       const stop = () => cutoff.reject(signal.reason);
       signal.addEventListener("abort", stop, { once: true });
@@ -443,6 +548,7 @@ export class Journey {
         const ready = await Promise.race([attempt, cutoff.promise]);
         signal.throwIfAborted();
         this.pinned = route;
+        this.release = release;
         this.started = performance.now();
         this.bytes = 0;
         const ms = Math.round(performance.now() - start);
@@ -464,6 +570,7 @@ export class Journey {
         )
           throw e;
         const ms = Math.round(performance.now() - start);
+        this.tried.add(route);
         this.scheduler.note(route, host, ms, false);
         this.trace({
           stage: "route",
@@ -475,6 +582,7 @@ export class Journey {
         });
         ctrl.abort();
       } finally {
+        if (this.release !== release) release();
         signal.removeEventListener("abort", stop);
         clearTimeout(timeout);
       }

@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   DownshiftMonitor,
+  prewarmDue,
   NextEpisodeWarmup,
 } from "../apps/web/src/quality.ts";
 import { choose, type Track } from "../packages/contracts/index.ts";
@@ -87,4 +88,26 @@ test("a cancelled next-episode prewarm cannot restart on buffer recovery", () =>
   const next = new NextEpisodeWarmup();
   assert.equal(next.begin(), true);
   assert.equal(next.active, true);
+});
+test("adaptive prewarm protects current buffer and gives a slower line a longer lead", () => {
+  assert.equal(prewarmDue(60, 44, 1, 6, 900000, fast), false);
+  assert.equal(prewarmDue(60, 44, 1, 6, 900000, slow), true);
+  assert.equal(prewarmDue(60, 44, 1, 1, 900000, slow), false);
+  assert.equal(prewarmDue(60, 57, 1, 2.5, 900000, fast), true);
+  assert.equal(prewarmDue(60, 50, 0.5, 6, 900000, fast), false);
+});
+test("a single burst of dropped frames must not permanently downgrade the current episode", () => {
+  const m = new DownshiftMonitor();
+  for (let n = 0; n < 18; n++)
+    assert.equal(
+      m.sample(
+        { track: tracks[0], tracks },
+        new Set(),
+        fast,
+        4,
+        n * 24,
+        n < 8 ? 0 : 24,
+      ),
+      undefined,
+    );
 });

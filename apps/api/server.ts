@@ -13,6 +13,7 @@ import fs from "node:fs";
 import { cloudflareVisitor } from "./cloudflare.ts";
 import { production, type Source, type Input } from "./catalog/index.ts";
 import { Store, range, type Open } from "./media/store.ts";
+import { Experience } from "./media/experience.ts";
 import { Diagnostics } from "./media/diagnostics.ts";
 import { fleet } from "./media/nodes.ts";
 import { Sessions } from "./media/sessions.ts";
@@ -83,6 +84,16 @@ export function server(o: Options = {}) {
   const level = process.env.LOG_LEVEL || "info";
   if (!["warn", "info", "silent"].includes(level))
     throw Error("无效配置 LOG_LEVEL");
+  function diskFree() {
+    try {
+      const disk = fs.statfsSync(store.root);
+      return disk.bavail * disk.bsize;
+    } catch {
+      return null;
+    }
+  }
+  const experience = new Experience();
+  const intents = new WeakMap<object, string>();
   const diagnostics = new Diagnostics();
   const log = (v: Record<string, unknown>) => {
     diagnostics.observe(v);
@@ -173,6 +184,7 @@ export function server(o: Options = {}) {
     log({
       event: "metrics",
       recent: diagnostics.snapshot(),
+      experience: experience.snapshot(),
       ready,
       cpu: Math.round((usage.user + usage.system) / (10 * (now - sampleTime))),
       memory: process.memoryUsage().rss,
@@ -349,8 +361,23 @@ export function server(o: Options = {}) {
       local && r.headers["x-hongguo-monitor"] === "1"
         ? {
             recent: diagnostics.snapshot(),
+            experience: experience.snapshot(),
             active: sessions.count,
             downloads: store.load.length,
+            routeDownloads: fleet?.downloads,
+            routeMbps: fleet?.rates(),
+            memory: process.memoryUsage.rss(),
+            queue: store.queue.length,
+            cache: {
+              hits: store.counters.hit,
+              merged: store.counters.merged,
+              started: store.counters.started,
+            },
+            diskFree: diskFree(),
+            warm: {
+              ...sessions.warmStats,
+              retried: store.counters.warmRetries,
+            },
             pressure: store.pressure,
             hkBudget: fleet?.quota,
             bidirectional: fleet?.double,
@@ -384,12 +411,16 @@ export function server(o: Options = {}) {
     if (!ready) throw new Fault(503, "NOT_READY", "服务暂不可用");
     const who = owner(r);
     const start = performance.now();
+    const body = payload(r);
+    const key = experience.open(who, body.intent);
     const p = await sessions.start(
       who,
-      payload(r),
+      body,
       r.id,
       () => !reply.raw.destroyed && access.has(who.split(":")[1]),
     );
+    const current = sessions.active.get(p.sessionId);
+    if (key && current) intents.set(current, key);
     log({
       request: r.id,
       event: "open",
@@ -397,6 +428,10 @@ export function server(o: Options = {}) {
       ms: Math.round(performance.now() - start),
     });
     return p;
+  });
+  app.post(prefix + "/experience", async (r, reply) => {
+    experience.report(owner(r), payload(r));
+    return reply.code(204).send();
   });
   app.post(prefix + "/playbacks/:id/measurement", async (r, reply) => {
     const s = sessions.lookup(owner(r), get(r), true),
@@ -410,6 +445,7 @@ export function server(o: Options = {}) {
       throw bad();
     if (!firstFrames.has(s)) {
       firstFrames.add(s);
+      experience.frame(intents.get(s), m.recovered === true);
       s.job.presented = true;
       log({
         event: "first-frame",

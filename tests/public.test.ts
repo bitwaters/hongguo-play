@@ -290,7 +290,15 @@ test("versioned modules cache only for an existing viewer, local diagnostics sta
   const health = async (h: Record<string, string>) =>
     app.inject({ url: "/health", headers: { ...h, "x-hongguo-monitor": "1" } });
   assert.equal((await health(headers)).statusCode, 404);
-  assert.ok((await health({ host: "127.0.0.1:3100" })).json().recent);
+  const internal = (await health({ host: "127.0.0.1:3100" })).json();
+  assert.ok(internal.recent);
+  assert.equal(internal.experience.attempts, 0);
+  assert.equal(internal.warm.adopted, 0);
+  assert.equal(
+    (await health({ host: "127.0.0.1", "x-forwarded-for": "192.0.2.3" })).json()
+      .experience,
+    undefined,
+  );
   assert.equal(
     (await health({ host: "127.0.0.1", "x-real-ip": "192.0.2.3" })).json()
       .recent,

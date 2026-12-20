@@ -285,3 +285,65 @@ test("V2.2 scheduling adapts to measured latency then expires old samples", () =
   s.update("hk", alive("hk"), 310000, 1900);
   assert.equal(s.routes(media, false, 310100)[0], "sh");
 });
+
+test("V2.3 shortens direct Hong Kong cold starts only with backup, retains proven slow path", () => {
+  const s = new Scheduler();
+  assert.equal(s.firstByteBudget("hk", media, true, 1000), 1950);
+  assert.equal(s.firstByteBudget("hk", media, false, 1000), 3500);
+  s.update("hk", alive("hk", "relay"), 1000);
+  assert.equal(s.firstByteBudget("hk", media, true, 1100), 2600);
+  s.update("hk", alive("hk"), 2000);
+  s.note("hk", media, 1950, false, 2000);
+  assert.equal(s.firstByteBudget("hk", media, true, 2100), 1750);
+  assert.equal(s.routes(media, true, 2100)[0], "sh");
+  s.note("hk", media, 2170, true, 2500);
+  assert.ok(s.firstByteBudget("hk", media, true, 3000) > 2200);
+  assert.equal(s.firstByteBudget("hk", media, true, 310000), 1950);
+});
+test("V2.3 concurrency reflects live work and 15s payload rate without excluding busy routes", () => {
+  const s = new Scheduler();
+  const release = s.reserve("sh");
+  s.update("sh", { ...alive("sh"), mbps: 5.9, active: 1 }, 1000);
+  assert.deepEqual(s.routes(media, false, 1200), ["hk", "sv", "sh"]);
+  release();
+  release();
+  assert.equal(s.downloads.sh, 0);
+  s.account("sv", 1875000, 3000);
+  assert.equal(s.rates(17999).sv, 1);
+  assert.equal(s.rates(18000).sv, 0);
+  assert.throws(() => new Scheduler(650, true, 0));
+});
+test("V2.3 downloads release failed and cancelled attempts and keep the winning route until finish", async () => {
+  const s = new Scheduler();
+  const j = new Journey(
+    s,
+    async (role) => {
+      if (role === "hk")
+        throw Object.assign(new Error(), { code: "ECONNRESET" });
+      return new Response("ok");
+    },
+    false,
+    () => {},
+  );
+  const reply = await driver(j);
+  assert.deepEqual(s.downloads, { hk: 0, sh: 1, sv: 0 });
+  await reply.text();
+  j.finish();
+  j.finish();
+  assert.deepEqual(s.downloads, { hk: 0, sh: 0, sv: 0 });
+  const c = new AbortController();
+  const k = new Journey(
+    s,
+    async () => {
+      c.abort();
+      throw new Error();
+    },
+    false,
+    () => {},
+  );
+  await assert.rejects(driver(k, { used: 0 }, c));
+  assert.equal(
+    Object.values(s.downloads).reduce((a, b) => a + b),
+    0,
+  );
+});

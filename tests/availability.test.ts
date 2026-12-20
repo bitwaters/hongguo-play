@@ -455,3 +455,32 @@ test("an expired media URL invalidates only its descriptor and opens the new ver
   assert.deepEqual(invalidated, ["rev1"]);
   assert.equal(sessions.count, 0);
 });
+
+test("next episode is counted once at readiness and once when adopted", async (t) => {
+  const { sessions, start, incoming, file, store } = stages(t);
+  const { request, parent } = await start();
+  const next = {
+    ...request,
+    episodeId: "next",
+    downshift: false,
+    quality: 720,
+  };
+  const warm = await sessions.prewarm("me", next);
+  assert.ok(warm.id);
+  incoming.resolve(
+    new Response(file, { headers: { "Content-Length": String(file.length) } }),
+  );
+  const job = sessions.warming.get(warm.id)!.job;
+  await job.ready.promise;
+  const child = await sessions.start(
+    "me",
+    { ...next, previous: parent.sessionId, prewarmId: warm.id },
+    "next",
+    () => true,
+  );
+  assert.equal(sessions.lookup("me", child.sessionId, true).job, job);
+  assert.equal(sessions.warmStats.requested, 1);
+  assert.equal(sessions.warmStats.ready, 1);
+  assert.equal(sessions.warmStats.adopted, 1);
+  assert.equal(store.counters.started, 1);
+});

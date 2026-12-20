@@ -2,6 +2,8 @@
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import http.client
+import calendar
+import datetime
 import ipaddress
 import os
 from urllib.parse import urlsplit
@@ -45,6 +47,56 @@ def counters():
     return result
 
 
+def percent(success, total):
+    return round(100*success/total, 2) if total else None
+
+
+def forecast(hk, budget, both, stamp):
+    """Use observed UTC days. Never fill a missing day with fictitious zero use."""
+    now = datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc)
+    today = now.date()
+    def bill(sent, received):
+        return 2*(sent+received) if both else sent
+    used = bill(hk["toSv"], hk["fromSv"])
+    day = bill(hk.get("dayToSv", 0), hk.get("dayFromSv", 0))
+    history = {x["date"]: bill(x["toSv"], x["fromSv"]) for x in hk.get("history", [])}
+    observed = [history[(today-datetime.timedelta(days=i)).isoformat()] for i in range(1,8)
+                if (today-datetime.timedelta(days=i)).isoformat() in history]
+    fraction = (now.hour*3600 + now.minute*60 + now.second)/86400
+    average = sum(observed)/len(observed) if observed else None
+    # With no completed day, report a provisional extrapolation only after 6h UTC.
+    rate = average if observed else day/fraction if fraction>=0.25 and "dayToSv" in hk else None
+    left = max(0, budget-used)
+    days = calendar.monthrange(today.year, today.month)[1]-today.day+1-fraction
+    return dict(estimatedBytes=used, todayBytes=day, remainingBytes=left, usagePct=round(100*used/budget,3),
+                observedDays=len(observed), dailyAverage7d=round(average) if observed else None,
+                forecastBasis="history" if observed else "today" if rate is not None else "pending",
+                monthEndBytes=round(used+days*rate) if rate is not None else None,
+                remainingDays=0 if not left else round(left/rate,2) if rate else None)
+
+
+def app_metrics(h):
+    # Explicit allow list for the private status file and system journal.
+    result = {}
+    groups = {
+        "experience": ("attempts started first failed cancelled unresolved firstPct successPct recovered "
+                       "recoveryPct afterStartFailures retries stalls stallMs networkDownshifts decodeDownshifts"),
+        "routeDownloads": "sv hk sh", "routeMbps": "sv hk sh",
+        "cache": "hits merged started", "warm": "requested ready failed adopted cancelled cached retried",
+    }
+    for key, fields in groups.items():
+        if isinstance(h.get(key), dict):
+            result[key] = {k: h[key][k] for k in fields.split() if k in h[key] and
+                           (h[key][k] is None or type(h[key][k]) in (int, float))}
+    for key in ("memory", "diskFree", "queue"):
+        if isinstance(h.get(key), int):
+            result[key] = h[key]
+    if "warm" in result:
+        w = result["warm"]
+        w["readyPct"] = percent(w.get("ready", 0), w.get("ready", 0)+w.get("failed", 0))
+    return result
+
+
 def probe(item):
     name, url = item
     options = ["--head", "--output", "/dev/null"] if name == "site" else ["--max-filesize", "8192"]
@@ -70,6 +122,9 @@ def probe(item):
             if "day" in health:
                 data["dayToSv"] = int(health["day"]["to_sv"])
                 data["dayFromSv"] = int(health["day"]["from_sv"])
+                data["history"] = [dict(date=x["date"], toSv=int(x["to_sv"]), fromSv=int(x["from_sv"]))
+                                   for x in health.get("history", [])[-7:]
+                                   if re.fullmatch(r"\d{4}-\d{2}-\d{2}", x["date"])]
         if name == "local" and code == 200:
             h = json.loads(body)
             if h.get("ready") is not True:
@@ -80,8 +135,15 @@ def probe(item):
                 data["recent"] = {k: {field: int(h["recent"][k][field] or 0)
                                       for field in ("samples", "failed", "p50", "p95")}
                                   for k in ("cold", "cached", "source", "hk", "sh", "sv")}
+                data.update(app_metrics(h))
+                recent = data["recent"]
+                hits = recent["cached"]["samples"]
+                data["frameCachePct"] = percent(hits, hits+recent["cold"]["samples"])
+                for key in ("sv", "hk", "sh", "source"):
+                    n = recent[key]["samples"]
+                    recent[key]["successPct"] = percent(n-recent[key]["failed"], n)
         return name, data
-    except (ValueError, KeyError, TypeError, AttributeError, OverflowError, OSError, subprocess.SubprocessError):
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError, OSError, subprocess.SubprocessError):
         return name, {"exit": -1}
 
 
@@ -141,11 +203,8 @@ class Alerts:
                     tests[key+".failures"] = (stats["failed"] >= 3 and stats["failed"] * 4 >= n, 2)
         hk = probes.get("hk", {})
         if local.get("hkBudget", 0) and "toSv" in hk:
-            used = hk["toSv"]
-            if local["bidirectional"]:
-                used = 2*(used+hk["fromSv"])
-            hk["estimatedBytes"] = used
-            hk["usagePct"] = round(used * 100/local["hkBudget"], 3)
+            hk.update(forecast(hk, local["hkBudget"], local["bidirectional"], now))
+            used = hk["estimatedBytes"]
             for pct in (70, 85, 95):
                 tests["hk.traffic."+str(pct)] = (used*100 >= pct*local["hkBudget"], 1)
         events = []
@@ -178,6 +237,7 @@ def monitor(spec, once=False):
     urls = targets(spec)
     window = Window()
     alerts = Alerts()
+    incidents = deque(maxlen=20)
     previous, old = counters(), {}
     runtime = os.getenv("RUNTIME_DIRECTORY")
     webhook = os.getenv("HONGGUO_ALERT_WEBHOOK")
@@ -204,6 +264,7 @@ def monitor(spec, once=False):
             stamp = int(time.time())
             events = alerts.evaluate(probes, stamp)
             for event in events:
+                incidents.append(event.copy())
                 event["node"] = socket.gethostname()
                 priority = "<3>" if event["state"] == "firing" else "<5>"
                 print(priority+json.dumps(event), flush=True)
@@ -214,7 +275,7 @@ def monitor(spec, once=False):
                 dest = Path(runtime) / "status.json"
                 try:
                     tmp = dest.with_suffix(".tmp")
-                    tmp.write_text(json.dumps(dict(activeAlerts=alerts.active, **sample)))
+                    tmp.write_text(json.dumps(dict(activeAlerts=alerts.active, recentAlerts=list(incidents), **sample)))
                     tmp.replace(dest)
                 except OSError:
                     print('<3>{"event":"status_write_failed"}', flush=True)

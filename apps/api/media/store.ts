@@ -1,3 +1,4 @@
+import { setTimeout as wait } from "node:timers/promises";
 import { download, retryDelay } from "./transport.ts";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -145,6 +146,8 @@ export type Job = {
   media: Media;
   dest: string;
   warm: number;
+  nextEpisode?: boolean;
+  warmRetried?: boolean;
   watchers: number;
   handles: number;
   blocked: number;
@@ -200,6 +203,7 @@ export class Store {
     downstream: 0,
     afterExit: 0,
     warmBytes: 0,
+    warmRetries: 0,
   };
   constructor(root: string, openSource?: Open) {
     this.root = path.resolve(root, "media");
@@ -301,6 +305,7 @@ export class Store {
     warm = false,
     request = "",
     priorRetries = 0,
+    nextEpisode = false,
   ) {
     const { track } = media;
     const key = cacheKey(show, ep, media);
@@ -352,6 +357,7 @@ export class Store {
       retryBudget: { used: priorRetries },
       queued: performance.now(),
       dest,
+      nextEpisode,
       watchers: warm ? 0 : 1,
       warm: warm ? 1 : 0,
       handles: 0,
@@ -472,6 +478,48 @@ export class Store {
     }
     throw new Fault(502, "MEDIA_HTTP", "视频服务器未返回可用内容");
   }
+  private async openMedia(m: Media, options: RequestInit, j: Job) {
+    try {
+      return await this.receive(m, options, j);
+    } catch (error) {
+      // Only the speculative next episode, before publishing any bytes.
+      // Share the original retry budget and cancellation signal. No
+      // compensation for a denial, Retry-After, or a representation error.
+      if (
+        !(error instanceof Fault) ||
+        !j.nextEpisode ||
+        !j.warm ||
+        j.watchers ||
+        j.received ||
+        j.warmRetried ||
+        j.retryBudget.used >= 2 ||
+        this.pressure ||
+        this.queue.length ||
+        options.signal?.aborted ||
+        ![
+          "MEDIA_CONNECT_TIMEOUT",
+          "MEDIA_DNS",
+          "MEDIA_ENDPOINTS_FAILED",
+        ].includes(error.code) ||
+        (error.delay ?? 0) > 2000
+      )
+        throw error;
+      const delay = Math.max(650, error.delay ?? 0);
+      if (performance.now() - j.queued + delay > 10000) throw error;
+      await wait(delay, undefined, { signal: options.signal ?? undefined });
+      if (
+        this.pressure ||
+        this.queue.length ||
+        j.retryBudget.used >= 2 ||
+        (!j.warm && !j.watchers)
+      )
+        throw error;
+      j.retryBudget.used++;
+      j.warmRetried = true;
+      this.counters.warmRetries++;
+      return this.receive(m, options, j);
+    }
+  }
   async fill(j: Job) {
     const multiplier = j.media.encrypt ? 3 : 1;
     const signal = AbortSignal.any([
@@ -510,7 +558,7 @@ export class Store {
           }
         },
         {
-          open: (m: Media, opts: RequestInit) => this.receive(m, opts, j),
+          open: (m: Media, opts: RequestInit) => this.openMedia(m, opts, j),
           signal,
           validate,
           start: (n: number) => {
@@ -579,6 +627,8 @@ export class Store {
       j.finished = performance.now();
       this.onEvent?.({
         event: "source",
+        nextEpisode: !!j.nextEpisode,
+        warmRetried: !!j.warmRetried,
         request: j.request,
         queueMs: Math.round(j.started! - j.queued),
         firstByteMs: j.first ? Math.round(j.first - j.queued) : null,

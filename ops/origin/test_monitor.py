@@ -1,7 +1,8 @@
 import unittest
-from monitor import Window, targets, counters, Alerts, deliver, probe
+from monitor import forecast, app_metrics, Window, targets, counters, Alerts, deliver, probe
 from unittest.mock import patch
 import json
+import datetime
 
 
 class Tests(unittest.TestCase):
@@ -12,6 +13,31 @@ class Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 targets(bad)
         self.assertIn("RetransSegs", counters())
+
+    def test_forecast_ignores_missing_days_and_tracks_utc_boundaries(self):
+        hk = dict(toSv=50, fromSv=5, dayToSv=15, dayFromSv=1)
+        def utc(month, day, hour):
+            return datetime.datetime(2026,month,day,hour,tzinfo=datetime.timezone.utc).timestamp()
+        self.assertIsNone(forecast(hk, 1000, True, utc(1,31,5))["monthEndBytes"])
+        partial = forecast(hk, 1000, True, utc(1,31,12))
+        self.assertEqual(partial["monthEndBytes"], 142)
+        self.assertEqual(partial["forecastBasis"], "today")
+        hk.update(history=[dict(date="2026-01-31",toSv=20,fromSv=5),
+                           dict(date="2026-01-25",toSv=10,fromSv=0),
+                           dict(date="2026-01-24",toSv=600,fromSv=0)])
+        estimate = forecast(hk,1000,True,utc(2,1,0))
+        self.assertEqual(estimate["observedDays"],2)
+        self.assertEqual(estimate["dailyAverage7d"],35)
+        self.assertEqual(estimate["monthEndBytes"],1090)
+        self.assertEqual(estimate["remainingBytes"],890)
+        self.assertEqual(forecast(hk,50,False,utc(2,1,0))["remainingDays"],0)
+
+    def test_metric_allowlist(self):
+        self.assertEqual(app_metrics(dict(warm=dict(ready=3,failed=1,private="hidden"),
+                                          experience=dict(started=4,intent=1,retries="hidden"),
+                                          routeMbps=dict(hk=2.8,other=1))),
+                         dict(warm=dict(ready=3,failed=1,readyPct=75),
+                              experience=dict(started=4),routeMbps=dict(hk=2.8)))
 
     def test_timeline(self):
         w = Window()

@@ -1,5 +1,5 @@
 import { negativeHEVC } from "./probe";
-import { DownshiftMonitor, NextEpisodeWarmup } from "./quality.ts";
+import { DownshiftMonitor, NextEpisodeWarmup, prewarmDue } from "./quality.ts";
 import { ref, shallowRef, computed } from "vue";
 import type { Ref } from "vue";
 import type {
@@ -123,6 +123,43 @@ export function engine(
     lock = 0,
     frameCallback = 0,
     priorSide = 0;
+  let intent = "",
+    waitStart = 0;
+  const freshReport = () => ({
+    started: false,
+    first: false,
+    retries: 0,
+    stalls: 0,
+    stallMs: 0,
+    network: 0,
+    decode: 0,
+  });
+  let report = freshReport();
+  function finishWait() {
+    if (!waitStart) return;
+    const ms = Math.round(performance.now() - waitStart);
+    waitStart = 0;
+    if (ms >= 250) {
+      report.stalls++;
+      report.stallMs += ms;
+    }
+  }
+  function sendReport(state: "sample" | "exit" | "fail" | "ended") {
+    if (!intent) return;
+    if (state !== "sample") finishWait();
+    void api("experience", "POST", { intent, state, ...report }).catch(
+      () => {},
+    );
+    if (state !== "sample") intent = "";
+  }
+  function beginIntent() {
+    sendReport("exit");
+    report = freshReport();
+    waitStart = 0;
+    intent = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
+      b.toString(16).padStart(2, "0"),
+    ).join("");
+  }
   const forbidden = new Set<number>();
   const activePath = (s: Playback) => "playbacks/" + s.sessionId;
   const url = () => (session.value ? activePath(session.value) : "");
@@ -227,7 +264,14 @@ export function engine(
       !v.seeking &&
       v.readyState >= 3 &&
       Number.isFinite(v.duration) &&
-      v.currentTime >= v.duration * 0.8 &&
+      prewarmDue(
+        v.duration,
+        v.currentTime,
+        v.playbackRate,
+        buffer.value - v.currentTime,
+        pb.track.bitrate || 0,
+        samples,
+      ) &&
       !document.hidden &&
       !(navigator as any).connection?.saveData;
     if (!allowed) {
@@ -253,6 +297,7 @@ export function engine(
     }
   }
   function clearMedia() {
+    finishWait();
     const v = video.value;
     media.abort();
     stopSoftware?.();
@@ -270,6 +315,7 @@ export function engine(
   }
   function stop() {
     if (!live) return;
+    sendReport("exit");
     write();
     order++;
     live = false;
@@ -285,6 +331,7 @@ export function engine(
     token = undefined;
   }
   function fail(message: string) {
+    sendReport("fail");
     failure.value = message;
     status.value = "";
     write();
@@ -306,10 +353,15 @@ export function engine(
       selected = chosen;
       presented.value = chosen;
       mode.value = requestedPath.value;
+      if (!report.started) {
+        report.started = true;
+        report.first = report.retries === 0;
+      }
       const current = url();
       if (current)
         void api(current + "/measurement", "POST", {
           ms: Math.round(lastMove - intentAt),
+          recovered: !report.first,
           path: wasSoft ? "hevc.js" : "native",
         }).catch(() => {});
     }
@@ -384,11 +436,16 @@ export function engine(
       if (!v.ended && !v.seeking) void prefetch();
     });
     event("pause", () => {
+      finishWait();
       playing.value = false;
       write();
       if (!v.ended) unWarm();
     });
     event("playing", () => {
+      if (waitStart) {
+        finishWait();
+        sendReport("sample");
+      }
       playing.value = true;
       preparing = false;
       stalled = false;
@@ -396,11 +453,22 @@ export function engine(
       if (frame.value) status.value = "";
     });
     event("waiting", () => {
+      if (
+        !waitStart &&
+        frame.value &&
+        !v.paused &&
+        !v.seeking &&
+        !locating &&
+        !document.hidden &&
+        wants
+      )
+        waitStart = performance.now();
       stalled = true;
       if (frame.value) status.value = "正在缓冲";
       if (!v.ended) unWarm();
     });
     event("seeking", () => {
+      finishWait();
       // Media keys and browser controls can bypass the page's seek handler.
       // Preserve their pending target across an offline reconnect as well.
       if (frame.value && !locating && Number.isFinite(v.currentTime)) {
@@ -421,6 +489,7 @@ export function engine(
       lastMove = performance.now();
     });
     event("ended", () => {
+      sendReport("ended");
       playing.value = false;
       wants = false;
       lastValid = v.currentTime;
@@ -659,6 +728,7 @@ export function engine(
         p.track.codec === "hevc" &&
         capabilities(video.value!, samples).soft
       ) {
+        report.retries++;
         selectPath(p, true);
         return;
       } else if (detail || decode || nativeSilent) {
@@ -810,6 +880,7 @@ export function engine(
       return;
     }
     retries++;
+    report.retries++;
     recovering = false;
     if (
       e.code === "NETWORK" &&
@@ -863,6 +934,7 @@ export function engine(
         "POST",
         {
           seriesId: current.meta.id,
+          intent: intent || undefined,
           episodeId: ep.id,
           quality: selected,
           ability: supported,
@@ -975,7 +1047,8 @@ export function engine(
       lost,
     );
     if (!change || performance.now() < lock) return;
-    if (change.quality) void prepareDownshift(change.quality, p, v);
+    if (change.quality)
+      void prepareDownshift(change.quality, p, v, change.slow);
     else if (stalled || change.slow) status.value = "正在缓冲，暂无更低画质";
     else status.value = "设备性能不足，暂无更低画质";
   }
@@ -983,6 +1056,7 @@ export function engine(
     value: number,
     p: Playback,
     v: HTMLVideoElement,
+    slow: boolean,
   ) {
     const ep = active.value;
     if (
@@ -1031,6 +1105,8 @@ export function engine(
       }
       warm = result.id;
       warmFor = ep.id;
+      if (slow) report.network++;
+      else report.decode++;
       await quality(value, true);
     } catch {
       // Warming the lower track is optional. Keep playing the current one.
@@ -1044,6 +1120,7 @@ export function engine(
   ) {
     if (!video.value) return;
     if (live) write();
+    beginIntent();
     transaction();
     const id = order;
     live = true;
@@ -1120,6 +1197,7 @@ export function engine(
     await connect();
   }
   function retry() {
+    beginIntent();
     transaction();
     retries = 0;
     rebuilt = false;

@@ -27,7 +27,7 @@ export async function api<T>(
     cache: "no-store",
     headers: data ? { "Content-Type": "application/json" } : {},
     body: data ? JSON.stringify(data) : undefined,
-    keepalive: method === "DELETE",
+    keepalive: method === "DELETE" || path === "experience",
   });
   if (res.status === 204) return undefined as T;
   const body = await res.json().catch(() => null);

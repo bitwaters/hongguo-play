@@ -2,16 +2,17 @@
 
 面向桌面浏览器的短剧播放器。后端负责目录、播放会话、媒体读取和缓存。浏览器优先原生播放，缺少可用的 HEVC 原生解码能力时使用 hevc.js。服务端无需安装 FFmpeg。观看进度、收藏和搜索历史保存在当前浏览器的 IndexedDB。
 
-**V2.2 支持主站直取及香港、上海双回源。** 默认不限播放、缓存填充和回源并发，按近期成功率、时延及吞吐选路。请参阅[简化验收](docs/release-v2.md)和[回源部署、监测及告警](docs/media-nodes.md)。参见[开源项目对照、上游诊断与可选媒体出口](docs/upstream.md)。默认模式仅监听服务器回环地址，不提供用户认证。不要把该端口直接暴露到公网。
+**V2.3 支持主站直取及香港、上海双回源。** 默认不限播放、缓存填充和回源并发，按近期失败、首块时间、实际下载数及吞吐选路。请参阅[简化验收](docs/release-v2.md)和[回源部署、监测及告警](docs/media-nodes.md)。参见[开源项目对照、上游诊断与可选媒体出口](docs/upstream.md)。默认模式仅监听服务器回环地址，不提供用户认证。不要把该端口直接暴露到公网。
 
 ## 从 GitHub 部署
 
 需要 Git、Docker Engine、Docker Compose v2.24.4 或更新版本和可用的 BuildKit。首次构建需要从镜像仓库和 npm 获取依赖。单机部署无需在宿主机安装 Node.js。建议在专用目录和独立 Docker 主机上操作。
 
 ~~~bash
-git clone --branch v2.2.0 --depth 1 https://github.com/bitwaters/hongguo-play.git
+git clone --branch main --single-branch https://github.com/bitwaters/hongguo-play.git
 cd hongguo-play
-git describe --tags --exact-match
+git rev-parse HEAD
+export VERSION="2.3.0-$(git rev-parse --short=7 HEAD)"
 umask 077
 test -e .env || cp .env.example .env
 docker compose config --quiet
@@ -31,7 +32,7 @@ ssh -N -L 13100:127.0.0.1:3100 user@server
 
 在电脑上打开 [转发后的首页](http://127.0.0.1:13100/)。浏览器按站点来源区分历史记录，变更协议、主机或端口后会进入不同的存储空间。
 
-自动画质按集选档。播放中出现持续低缓冲且带宽不足，或漏帧率偏高时，播放器会先尝试预热同一集的低画质轨道。首段可读后才切换，准备超时或失败时保留原视频。预热复用现有名额，省流量模式下跳过。带宽改善时，下一集的预热和起播会重新选档。每集播放期间最多预热下一集一次。暂停、缓冲或拖动取消预热后，切集时按需加载。也可以随时手动切换。
+自动画质按集选档。播放中出现持续低缓冲且带宽不足，或连续出现掉帧且窗口漏帧率超过 5% 时，播放器会先尝试预热同一集的低画质轨道。首段可读后才切换，准备超时或失败时保留原视频。预热复用现有名额，省流量模式下跳过。带宽改善时，下一集的预热和起播会重新选档。每集最多发起一次下一集预热，结合播放进度、缓冲、倍速及吞吐，提前约 6–22 秒准备。遇到短暂连接故障，服务端可在共享重试预算内补试一次。暂停、缓冲或拖动取消预热后，切集时按需加载。也可以随时手动切换。
 
 ## 可选公网 IP 入口
 
@@ -41,7 +42,7 @@ ssh -N -L 13100:127.0.0.1:3100 user@server
 
 ~~~bash
 export PUBLIC_IP=192.0.2.10
-export VERSION="2.2.0-$(git rev-parse --short=7 HEAD)"
+export VERSION="2.3.0-$(git rev-parse --short=7 HEAD)"
 docker compose -f compose.yaml -f compose.public.yaml config --quiet
 docker compose -f compose.yaml -f compose.public.yaml up -d --build --wait
 curl -fsSI "http://${PUBLIC_IP}:3100/"
@@ -51,7 +52,7 @@ curl -fsSI "http://${PUBLIC_IP}:3100/"
 
 如需直接为公网 IP 签发 HTTPS 证书，确认外部可以连通 TCP 443 后，给上面的两条 Compose 命令追加第三份配置文件（放在子命令前）`-f compose.public-tls.yaml`。Caddy 通过 TCP 443 向 Let's Encrypt 申请并自动续签短期 IP 证书。保留 `certificates` 卷，保持 443 可达，首次签发后用 `curl -fsSI "https://${PUBLIC_IP}/"` 和浏览器验证证书及播放。两种协议的会话和浏览器存储相互隔离。
 
-V2.2 公网配置默认使用 `PUBLIC_PLAY_LIMIT=0` 和 `DOWNLOAD_LIMIT=0`，播放和下载均不限名额。旧环境中的正整数仍然生效。更新时核对最终 Compose 配置。三节点部署另见[回源和监测说明](docs/media-nodes.md)。仅修改 Caddyfile 时要重建 `public` 容器以重新载入配置。
+V2.3 公网配置默认使用 `PUBLIC_PLAY_LIMIT=0` 和 `DOWNLOAD_LIMIT=0`，播放和下载均不限名额。旧环境中的正整数仍然生效。更新时核对最终 Compose 配置。三节点部署另见[回源和监测说明](docs/media-nodes.md)。仅修改 Caddyfile 时要重建 `public` 容器以重新载入配置。
 
 公网模式下 `FAILED_SESSION_MS` 默认为 90000 毫秒，给等待 60 秒后重试的浏览器留出网络延迟余量。失败时立即释放播放名额和媒体引用，仅保留失败会话记录供原访客重试。正常关闭和过期会话仍保留 60 秒。
 
@@ -81,7 +82,7 @@ V2.2 公网配置默认使用 `PUBLIC_PLAY_LIMIT=0` 和 `DOWNLOAD_LIMIT=0`，播
 
 | 变量 | 值 | 用途 |
 | --- | --- | --- |
-| `VERSION` | `2.2.0` | 镜像标签，不含 Git 标签前缀 v。未设置时 Compose 回落到 2.2.0 |
+| `VERSION` | `2.3.0` | 镜像标签，不含 Git 标签前缀 v。未设置时 Compose 回落到 2.3.0 |
 | `PORT` | 3100 | 仅映射到 127.0.0.1。修改后相应调整访问地址与 SSH 转发 |
 | `PLAYBACK_SOURCE` | kid | 播放信息适配器。旧版兼容选项为 rc11 |
 | `PLAYBACK_RECOVERY` | refresh | 主备连接故障后按原通道重新取源。可选 single 仅在 kid 的符合条件的重试中使用单集接口。单集接口返回空数据后暂停新调用 5 分钟，后续恢复使用原接口 |
@@ -95,20 +96,22 @@ V2.2 公网配置默认使用 `PUBLIC_PLAY_LIMIT=0` 和 `DOWNLOAD_LIMIT=0`，播
 
 ## 更新、回退与停止
 
-首次部署固定 Git 标签，检出后处于分离 HEAD 状态。升级前记下当前提交、镜像 ID、配置和卷名。保留原镜像，避免不同源码复用同一标签。更新时获取目标版本，并用对应的版本号设置 `.env` 中的 `VERSION`。下方以重新核验此版本为例。
+三台服务器统一跟踪 GitHub 的 `main` 分支，云端调试通过后再合并和发布。升级前记下当前提交、镜像 ID、配置和卷名。保留原镜像，避免不同源码复用同一标签。更新时核对云端已验证的完整提交号，并通过部署环境传入对应的镜像版本。下方以重新核验此版本为例。
 
 ~~~bash
-git status --short
-git fetch --tags origin
-git switch --detach v2.2.0
-export VERSION=2.2.0
+set -e
+test "$(git branch --show-current)" = main
+test -z "$(git status --porcelain)"
+git pull --ff-only origin main
+test "$(git rev-parse HEAD)" = "${EXPECTED_COMMIT:?请先设置已验证的完整提交号}"
+export VERSION="2.3.0-$(git rev-parse --short=7 HEAD)"
 docker compose config --quiet
 docker compose build app
 docker compose up -d --no-build --wait --wait-timeout 120
 docker compose ps
 ~~~
 
-升级时将 Git 标签与镜像版本同时替换为目标值。使用同一 Compose 工程名和持久卷。回退时检出旧标签、恢复旧配置，显式指定旧 `VERSION`，核对旧镜像 ID，再执行 `docker compose up -d --no-build --force-recreate --wait`。单独拉取代码不会更新运行中的容器。
+升级时核对目标提交和镜像版本。使用同一 Compose 工程名和持久卷。回退时恢复旧部署参数，显式指定旧 `VERSION`，核对旧镜像 ID，再执行 `docker compose up -d --no-build --force-recreate --wait`。单独拉取代码不会更新运行中的容器。
 
 - 查看近期日志可执行 `docker compose logs --since 10m app`。
 - 临时停止可执行 `docker compose stop`，保留容器和持久卷。

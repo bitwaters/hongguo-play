@@ -63,6 +63,19 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reloaded.today()["from_sv"],8)
         self.assertEqual(reloaded.today()["to_sv"],6)
 
+        self.assertEqual(reloaded.data["history"]["2001-12-01"]["to_sv"],500)
+
+    def test_last_seven_utc_days_survive_restart(self):
+        meter=Traffic(self.path)
+        for n in range(1,10):
+            meter.data["day"]=dict(date=f"2001-01-{n:02d}",to_sv=10*n,from_sv=n)
+            meter.today()
+        meter.save()
+        history=Traffic(self.path).data["history"]
+        self.assertEqual(len(history),7)
+        self.assertEqual(min(history),"2001-01-03")
+        self.assertEqual(history["2001-01-09"]["from_sv"],9)
+
     async def test_deny(self):
         r,w=await self.request(b"CONNECT localhost:443 HTTP/1.1")
         self.assertIn(b"403",await r.read())

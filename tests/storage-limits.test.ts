@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate, setTimeout } from "node:timers/promises";
 import type { Media, Source } from "../apps/api/catalog/index.ts";
-import { hash } from "../apps/api/common.ts";
+import { hash, Fault } from "../apps/api/common.ts";
 import { Store, memoryPressure } from "../apps/api/media/store.ts";
 import { server } from "../apps/api/server.ts";
 
@@ -263,4 +263,51 @@ test("V2.1 admits eight viewers and starts four distinct cold downloads together
     assert.equal(r.statusCode, 206);
     assert.deepEqual(r.rawPayload, data.subarray(0, 12));
   }
+});
+
+test("only a transient next episode prewarm gets one retry within the shared budget", async (t) => {
+  for (const [code, next, used, expected] of [
+    ["MEDIA_CONNECT_TIMEOUT", true, 0, 2],
+    ["MEDIA_CONNECT_TIMEOUT", true, 2, 1],
+    ["MEDIA_CONNECT_TIMEOUT", false, 0, 1],
+    ["MEDIA_DENIED", true, 0, 1],
+    ["MEDIA_RATE_LIMIT", true, 0, 1],
+    ["MEDIA_TLS", true, 0, 1],
+  ] as const) {
+    const root = mkdtempSync(join(tmpdir(), "hg-warm-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    let calls = 0;
+    const store = new Store(root, async () => {
+      if (++calls === 1) throw new Fault(504, code, "error");
+      return response();
+    });
+    store.reserve = 0;
+    const job = store.attach("show", "episode", video, true, "req", used, next);
+    if (expected === 2) await job.ready.promise;
+    else await assert.rejects(job.ready.promise);
+    await drain(store);
+    assert.equal(calls, expected);
+    assert.equal(job.retryBudget.used, used + expected - 1);
+    assert.equal(store.counters.warmRetries, expected - 1);
+    store.detach(job, true);
+  }
+});
+
+test("closing a prewarm during backoff cancels its retry", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "hg-cancel-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let calls = 0;
+  const store = new Store(root, async () => {
+    calls++;
+    throw new Fault(504, "MEDIA_DNS", "error");
+  });
+  store.reserve = 0;
+  const job = store.attach("show", "episode", video, true, "req", 0, true);
+  const stopped = assert.rejects(job.ready.promise);
+  await setTimeout(50);
+  store.detach(job, true);
+  await stopped;
+  await drain(store);
+  assert.equal(calls, 1);
+  assert.equal(store.jobs.size, 0);
 });
