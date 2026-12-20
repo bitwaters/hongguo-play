@@ -12,11 +12,18 @@ test("offline diagnostics keep API failures, connection attempts, jobs and frame
     { route: "/stream/:id", code: "MEDIA_CONNECT" },
     { event: "open", cacheHit: false },
     { event: "open", cacheHit: true },
-    { event, stage, host, connection: "ECONNRESET", code: "MEDIA_CONNECT" },
+    {
+      event,
+      stage,
+      host,
+      v11: "absent",
+      connection: "ECONNRESET",
+      code: "MEDIA_CONNECT",
+    },
     { event, stage, host, connection: "ECONNREFUSED" },
-    { event, stage, host, status: 429 },
+    { event, stage, host, v11: "promoted", status: 429 },
     { event, stage: "retry", host, reason: hidden },
-    { event, stage, host: hidden, status: 200, url: hidden },
+    { event, stage, host: hidden, v11: hidden, status: 200, url: hidden },
     { event: "source", result: "failed", errorCode: "MEDIA_WAIT" },
     { event: "source", result: "complete" },
     { event: "source", result: "cancelled" },
@@ -33,6 +40,7 @@ test("offline diagnostics keep API failures, connection attempts, jobs and frame
   const out = JSON.parse(run.stdout);
   assert.deepEqual(out.opens, { miss: 1, hit: 1 });
   assert.deepEqual(out.playbackErrors, { SOURCE_EMPTY: 1, other: 1 });
+  assert.deepEqual(out.v11Choice, { absent: 1, promoted: 1 });
   assert.deepEqual(out.hostGroups[host], {
     ECONNRESET: 1,
     ECONNREFUSED: 1,

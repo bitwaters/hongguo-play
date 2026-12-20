@@ -8,6 +8,7 @@ const report = {
   playbackErrors: counts(),
   mediaHeaders: counts(),
   hostGroups: counts(),
+  v11Choice: counts(),
   downloads: counts(),
   firstFrames: counts(),
   invalidLines: 0,
@@ -77,6 +78,8 @@ for await (const line of createInterface({
       : "failed:" + reason(e.errorCode);
     increment(report.downloads, result);
   } else if (e.event === "media_request" && e.stage === "headers") {
+    if (["primary", "promoted", "deferred", "absent"].includes(e.v11))
+      increment(report.v11Choice, e.v11);
     const category = header(e);
     increment(report.mediaHeaders, category);
     // Only the existing truncated host digest can be included. Cap cardinality.

@@ -99,10 +99,12 @@ export class EndpointHistory {
   }
 }
 const upstreamHistory = new EndpointHistory();
+const v11Host = "v11-reading-videocdn302.qznovelvod.com";
 type Policy = {
   request?: Request;
   history?: EndpointHistory;
   backupUrl?: string;
+  preferV11?: boolean;
   headersMs?: number;
   firstByteMs?: number;
   stallMs?: number;
@@ -172,21 +174,37 @@ export async function download(
   const history =
     policy.history ?? (policy.request ? undefined : upstreamHistory);
   let alternate = policy.backupUrl;
-  if (history && alternate) {
+  const primaryV11 = initial.hostname === v11Host;
+  let backupV11 = false;
+  if ((history || policy.preferV11) && alternate) {
     let second: URL | undefined;
     try {
       second = mediaTarget(alternate);
     } catch {
       // Leave the original first choice intact. Recheck on actual fallback.
     }
-    if (
-      second &&
-      history.score(second.hostname) > history.score(initial.hostname)
-    ) {
+    // Rank only the two original, validated URLs. A recent connection
+    // failure suspends the preference until the normal history expires.
+    const rank = (u: URL) => {
+      const score = history?.score(u.hostname) ?? 0;
+      return policy.preferV11 && u.hostname === v11Host && score >= 0
+        ? 2
+        : score;
+    };
+    backupV11 = second?.hostname === v11Host;
+    if (second && rank(second) > rank(initial)) {
       alternate = initial.href;
       initial = second;
     }
   }
+  const v11Choice =
+    initial.hostname === v11Host
+      ? primaryV11
+        ? "primary"
+        : "promoted"
+      : primaryV11 || backupV11
+        ? "deferred"
+        : "absent";
   let firstConnection: "primary" | "backup" | undefined = "primary";
   const stop = new AbortController();
   const signal = AbortSignal.any([parent, stop.signal]);
@@ -233,6 +251,9 @@ export async function download(
         hop,
         host: hash(u.hostname).slice(0, 12),
         offset,
+        ...(policy.preferV11 && firstConnection === "primary"
+          ? { v11: v11Choice }
+          : {}),
       };
       let r: Response;
       // Cleared before dispatch so redirects, resumes and HTTP retries never

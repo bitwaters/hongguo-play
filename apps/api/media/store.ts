@@ -157,6 +157,7 @@ export class Store {
   jobs = new Map<string, Job>();
   queue: Job[] = [];
   limit = number("DOWNLOAD_LIMIT", 3);
+  private readonly preferV11 = process.env.MEDIA_PREFER_V11 === "1";
   cap = number("CACHE_MIB", 4096) * MiB;
   reserve = number("MIN_FREE_MIB", 256, 0) * MiB;
   ttl = number("CACHE_HOURS", 72) * 3600000;
@@ -400,6 +401,7 @@ export class Store {
         ? await this.openSource(m, options)
         : await download(m.url, options.signal!, {
             backupUrl: m.backupUrl,
+            preferV11: this.preferV11,
             budget: retryBudget,
             representation: (enabled) => {
               job.canResume = enabled;
