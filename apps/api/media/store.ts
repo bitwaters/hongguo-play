@@ -18,6 +18,34 @@ export type Reader = {
   wait: (position: number, signal: AbortSignal) => Promise<void>;
 };
 const MiB = 1048576;
+const transferLimitMs = 120_000;
+
+// Slow trickles can keep the inactivity timer alive for the entire transfer.
+// Use two independent windows of actual payload, excluding setup and TTFB.
+export class StartupRate {
+  private previous?: { time: number; bytes: number };
+  private slowWindows = 0;
+  sample(time: number, bytes: number, total: number, durationMs: number) {
+    const previous = this.previous;
+    if (!previous) {
+      this.previous = { time, bytes };
+      return false;
+    }
+    const elapsed = time - previous.time;
+    if (elapsed < 6000) return false;
+    this.previous = { time, bytes };
+    const delta = bytes - previous.bytes;
+    const slow =
+      total > 0 &&
+      durationMs > 0 &&
+      bytes < total / 10 &&
+      delta > 0 &&
+      delta * 2 * Math.max(transferLimitMs, durationMs) < total * elapsed;
+    this.slowWindows = slow ? this.slowWindows + 1 : 0;
+    return this.slowWindows >= 2;
+  }
+}
+
 function validate(file: string) {
   const f = fs.openSync(file, "r");
   try {
@@ -103,6 +131,8 @@ export type Job = {
   warm: number;
   watchers: number;
   handles: number;
+  blocked: number;
+  presented?: boolean;
   reserved: number;
   received: number;
   abort: AbortController;
@@ -296,6 +326,7 @@ export class Store {
       watchers: warm ? 0 : 1,
       warm: warm ? 1 : 0,
       handles: 0,
+      blocked: 0,
       reserved: 0,
       received: 0,
       abort: new AbortController(),
@@ -407,8 +438,10 @@ export class Store {
     const multiplier = j.media.encrypt ? 3 : 1;
     const signal = AbortSignal.any([
       j.abort.signal,
-      AbortSignal.timeout(120000),
+      AbortSignal.timeout(transferLimitMs),
     ]);
+    const startup = new StartupRate();
+    let expected = 0;
     const reserve = (amount: number) => {
       this.makeRoom(amount * multiplier + indexBytes, j);
       j.reserved = amount * multiplier + indexBytes;
@@ -443,6 +476,7 @@ export class Store {
           signal,
           validate,
           start: (n: number) => {
+            expected = n;
             reserve(n || MiB);
             if (!n) j.delivery = "full";
           },
@@ -457,6 +491,29 @@ export class Store {
             }
             j.received = n;
             this.counters.bytes += delta;
+            // Only a single viewer blocked before first output may retry.
+            // Leave ongoing playback, shared transfers, resume and retries alone.
+            if (
+              !j.presented &&
+              !j.canResume &&
+              !j.retryBudget.used &&
+              j.delivery === "progressive" &&
+              startup.sample(
+                j.lastByte,
+                n,
+                expected,
+                j.media.track.duration ?? 0,
+              ) &&
+              j.watchers === 1 &&
+              !j.warm &&
+              j.blocked > 0
+            )
+              throw new Fault(
+                503,
+                "MEDIA_SLOW_START",
+                "媒体传输过慢，稍后重试",
+                1000,
+              );
           },
         },
       );
@@ -528,8 +585,15 @@ export class Store {
     start: number,
     signal: AbortSignal,
   ) {
-    await reader.wait(Math.max(start, job.adoptionFloor ?? 0), signal);
-    signal.throwIfAborted();
+    const position = Math.max(start, job.adoptionFloor ?? 0);
+    const blocked = position >= reader.available;
+    if (blocked) job.blocked++;
+    try {
+      await reader.wait(position, signal);
+      signal.throwIfAborted();
+    } finally {
+      if (blocked) job.blocked--;
+    }
   }
   async *read(
     j: Job,
@@ -552,7 +616,7 @@ export class Store {
       }
       for (let pos = start; pos <= end;) {
         signal.throwIfAborted();
-        await reader.wait(pos, signal);
+        await this.waitReadable(j, reader, pos, signal);
         const n = Math.min(128 * 1024, end - pos + 1, reader.available - pos);
         const { bytesRead, buffer } = await file.read(
           Buffer.allocUnsafe(n),

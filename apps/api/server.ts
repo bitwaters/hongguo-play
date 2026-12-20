@@ -378,6 +378,7 @@ export function server(o: Options = {}) {
       throw bad();
     if (!firstFrames.has(s)) {
       firstFrames.add(s);
+      s.job.presented = true;
       log({
         event: "first-frame",
         request: s.request,
