@@ -6,8 +6,29 @@ import { join } from "node:path";
 import { setImmediate, setTimeout } from "node:timers/promises";
 import type { Media, Source } from "../apps/api/catalog/index.ts";
 import { hash } from "../apps/api/common.ts";
-import { Store } from "../apps/api/media/store.ts";
+import { Store, memoryPressure } from "../apps/api/media/store.ts";
 import { server } from "../apps/api/server.ts";
+
+test("unlimited cgroups use host RAM while smaller container limits remain effective", () => {
+  const host = 4096 * 1048576;
+  const container = host / 4;
+  for (const limit of [0, Number(2n ** 64n - 1n), host * 2]) {
+    assert.equal(memoryPressure(limit, host, host / 2, host / 32), false);
+    assert.equal(memoryPressure(limit, host, host / 10, host / 32), true);
+  }
+  assert.equal(
+    memoryPressure(container, host, container / 2, host / 32),
+    false,
+  );
+  assert.equal(
+    memoryPressure(container, host, container / 10, host / 32),
+    true,
+  );
+  assert.equal(
+    memoryPressure(container, host, container / 2, container * 0.9),
+    true,
+  );
+});
 
 async function drain(store: Store) {
   for (let i = 0; i < 200 && store.load.length; i++) await setTimeout(10);

@@ -2,6 +2,7 @@ import { download, retryDelay } from "./transport.ts";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { open } from "node:fs/promises";
+import { totalmem } from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import type { Media } from "../catalog/index.ts";
@@ -19,6 +20,21 @@ export type Reader = {
 };
 const MiB = 1048576;
 const transferLimitMs = 120_000;
+
+// Some cgroup v2 hosts expose "max" to Node as UINT64_MAX. Comparing
+// available RAM with that sentinel would permanently suppress prewarming.
+export function memoryPressure(
+  limit: number,
+  physical: number,
+  available: number,
+  rss: number,
+) {
+  const memory =
+    limit > 0 && Number.isSafeInteger(limit)
+      ? Math.min(limit, physical)
+      : physical;
+  return memory > 0 && (available < memory * 0.15 || rss > memory * 0.85);
+}
 
 // Slow trickles can keep the inactivity timer alive for the entire transfer.
 // Use two independent windows of actual payload, excluding setup and TTFB.
@@ -158,11 +174,11 @@ export class Store {
   queue: Job[] = [];
   limit = number("DOWNLOAD_LIMIT", 0, 0) || Infinity;
   get pressure() {
-    const memory = process.constrainedMemory();
-    return (
-      memory > 0 &&
-      (process.availableMemory() < memory * 0.15 ||
-        process.memoryUsage.rss() > memory * 0.85)
+    return memoryPressure(
+      process.constrainedMemory(),
+      totalmem(),
+      process.availableMemory(),
+      process.memoryUsage.rss(),
     );
   }
   shedBackground() {
