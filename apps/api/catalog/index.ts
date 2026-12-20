@@ -61,6 +61,8 @@ export function production(
   const listings = new Memo<Catalog>(),
     details = new Memo<Details>(),
     sources = new Memo<Media[]>();
+  const modelTtlMs = 300000;
+  let singlePausedUntil = 0;
   const covers = new Map<string, string>(),
     pictures = new Memo<{ type: string; data: Buffer }>();
   function cover(raw: unknown) {
@@ -168,11 +170,18 @@ export function production(
       return !state.consecutive && !state.limitMs && !state.probing;
     },
     resolve(id, ep, failedPair = false) {
+      // A blank Single response ends that attempt. For later recoveries,
+      // keep usable/in-flight Single models but pause new Single lookups.
+      const singleKey = "single:" + ep.id;
+      const now = Date.now();
       const singleOnly =
-        provider === "kid" && recovery === "single" && failedPair;
-      // Coalesce concurrent retries without replacing the normal playback model.
-      const cacheKey = singleOnly ? "single:" + ep.id : ep.id;
-      return sources.get(cacheKey, 300000, async () => {
+        provider === "kid" &&
+        recovery === "single" &&
+        failedPair &&
+        (now >= singlePausedUntil ||
+          (sources.entries.get(singleKey)?.end ?? 0) > now);
+      const cacheKey = singleOnly ? singleKey : ep.id;
+      return sources.get(cacheKey, modelTtlMs, async () => {
         const rows =
           provider === "kid" && !singleOnly
             ? await kidTracks(ep.id)
@@ -202,13 +211,15 @@ export function production(
                     e.code === "BUSINESS_REJECTED"
                   )
                     throw new Fault(403, "SOURCE_DENIED", "该集目前无法访问");
-                  if (e.code === "PLAYBACK_EMPTY_RESPONSE")
+                  if (e.code === "PLAYBACK_EMPTY_RESPONSE") {
+                    if (singleOnly) singlePausedUntil = Date.now() + modelTtlMs;
                     throw new Fault(
                       502,
                       "SOURCE_EMPTY",
                       "片源没有返回可用数据",
                       e.retryAfterMs || remaining || undefined,
                     );
+                  }
                   if (e.code === upstream.ERR_BVC2_ONLY)
                     throw new Fault(415, "UNSUPPORTED", "片源暂不兼容");
                   throw e;

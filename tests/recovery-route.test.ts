@@ -165,3 +165,80 @@ test("recovery preserves refusal, rate limits and cooldown without trying anothe
   }
   assert.equal(calls.mock.calls.length, 6);
 });
+
+test("an empty Single ends the attempt and pauses only new Single calls for one model TTL", async (t) => {
+  let now = 10000;
+  t.mock.method(Date, "now", () => now);
+  const compat = require("../packages/source/service/app-source.js");
+  const http = require("../packages/source/util/http.js");
+  const device = require("../packages/source/service/playback-device.js");
+  const tab = require("../packages/source/kid/tab.cjs");
+  const guard = require("../packages/source/service/upstream-guard.js");
+  guard.reset();
+  t.after(() => guard.reset());
+  t.mock.method(device, "getPlaybackDevice", async () => ({}));
+  t.mock.method(tab, "request", () => ({}));
+  const empty = { ...ep, id: "12345678902" };
+  const next = { ...ep, id: "12345678903" };
+  const normal = t.mock.method(http, "send", async () => ({
+    status: 200,
+    text: () =>
+      JSON.stringify({
+        data: {
+          [next.id]: {
+            video_model: {
+              video_list: [
+                {
+                  main_url: url,
+                  video_meta: {
+                    codec_type: "hevc",
+                    vwidth: 720,
+                    vheight: 1280,
+                    definition: "720p",
+                  },
+                },
+              ],
+            },
+          },
+        },
+      }),
+  }));
+  const single = t.mock.method(compat, "fetch", async (id: string) => {
+    if (id === empty.id) {
+      guard.reportEmpty(id);
+      throw Object.assign(Error("empty"), {
+        code: "PLAYBACK_EMPTY_RESPONSE",
+        retryAfterMs: 5000,
+      });
+    }
+    return [
+      {
+        url,
+        codec: "hevc",
+        width: 720,
+        height: 1280,
+        size: 50000,
+        definition: "720p",
+      },
+    ];
+  });
+  const app = production("kid", "single");
+  const cached = await app.resolve("s", ep, true);
+  await assert.rejects(app.resolve("s", empty, true), {
+    code: "SOURCE_EMPTY",
+    delay: 5000,
+  });
+  await assert.rejects(app.resolve("s", empty, true), {
+    code: "SOURCE_COOLDOWN",
+  });
+  assert.equal(normal.mock.calls.length, 0);
+  assert.equal(await app.resolve("s", ep, true), cached);
+  now += 299999;
+  const rows = await app.resolve("s", next, true);
+  assert.equal(rows[0].recovery, undefined);
+  assert.equal(single.mock.calls.length, 2);
+  assert.equal(normal.mock.calls.length, 1);
+  now++;
+  assert.equal((await app.resolve("s", next, true))[0].recovery, "single");
+  assert.equal(single.mock.calls.length, 3);
+});

@@ -84,7 +84,7 @@ curl -fsSI "http://${PUBLIC_IP}:3100/"
 | `VERSION` | `1.2.0-rc.15.1` | 镜像标签，不含 Git 标签前缀 v。未设置时 Compose 回落到 1.2.0 |
 | `PORT` | 3100 | 仅映射到 127.0.0.1。修改后相应调整访问地址与 SSH 转发 |
 | `PLAYBACK_SOURCE` | kid | 播放信息适配器。旧版兼容选项为 rc11 |
-| `PLAYBACK_RECOVERY` | refresh | 主备连接故障后按原通道重新取源。可选 single 仅在 kid 的符合条件的重试中使用单集接口 |
+| `PLAYBACK_RECOVERY` | refresh | 主备连接故障后按原通道重新取源。可选 single 仅在 kid 的符合条件的重试中使用单集接口。单集接口返回空数据后暂停新调用 5 分钟，后续恢复使用原接口 |
 | `CACHE_MIB`、`CACHE_HOURS` | 4096、72 | 服务端缓存上限与保留时间 |
 | `MIN_FREE_MIB` | 256 | 磁盘预留量。空间不足时先检查卷和 Docker 存储 |
 | `PLAY_LIMIT`、`DOWNLOAD_LIMIT` | 1、3 | 同时播放的会话数和服务端下载并发上限 |
