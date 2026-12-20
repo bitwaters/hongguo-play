@@ -10,6 +10,8 @@ import {
 } from "../../../packages/contracts/index.ts";
 import { bad, Fault, issue, limited, number, unavailable } from "../common.ts";
 import { Store, type Job } from "./store.ts";
+const lostEndpoints = (code?: string) =>
+  code === "MEDIA_ENDPOINTS_FAILED" || code === "MEDIA_BACKUP_COOLDOWN";
 export type Session = {
   id: string;
   request: string;
@@ -218,7 +220,7 @@ export class Sessions {
       );
     const media = rows.find((m) => m.track === chosen)!;
     if (failed && !quality && !media.cachedOnly) {
-      // With one automatic retry left, prefer an already complete track of
+      // On automatic retry, prefer an already complete track of
       // the current version, then a lower track on a different endpoint.
       const options = rows
         .filter(
@@ -303,7 +305,7 @@ export class Sessions {
           prior.show === seriesId &&
           prior.ep === episodeId &&
           prior.state === "failed" &&
-          prior.failure?.errorCode === "MEDIA_ENDPOINTS_FAILED"
+          lostEndpoints(prior.failure?.errorCode)
           ? prior
           : undefined,
       );
@@ -358,13 +360,12 @@ export class Sessions {
     }
   }
   failed(job: Job) {
-    // Drop a dead endpoint pair before the next budgeted playback attempt.
-    // A single connection failure or a partial read keeps the descriptor.
+    // Drop the descriptor before a budgeted retry only if both endpoints
+    // failed, or the backup is cooling down after repeated failures.
     if (
       job.failure instanceof Fault &&
-      ["MEDIA_EXPIRED", "MEDIA_CHANGED", "MEDIA_ENDPOINTS_FAILED"].includes(
-        job.failure.code,
-      )
+      (lostEndpoints(job.failure.code) ||
+        ["MEDIA_EXPIRED", "MEDIA_CHANGED"].includes(job.failure.code))
     )
       this.source.invalidate?.(job.ep, job.media);
     for (const s of this.active.values())
@@ -375,6 +376,7 @@ export class Sessions {
   }
   async prewarm(owner: string, input: any) {
     const s = this.lookup(owner, input.sessionId, true);
+    const downshift = input.downshift === true;
     if (
       s.warm ||
       this.source.canPrewarm?.() === false ||
@@ -382,27 +384,53 @@ export class Sessions {
       this.store.queue.length
     )
       return { state: "skipped" };
-    const { episodes } = await this.source.detail(s.show);
-    const curr = episodes.find((e) => e.id === s.ep);
-    if (
-      !curr ||
-      !episodes.some(
-        (e) =>
-          e.id === input.episodeId && e.index === curr.index + 1 && e.available,
+    if (downshift) {
+      if (
+        input.episodeId !== s.ep ||
+        !Number.isSafeInteger(input.quality) ||
+        input.quality <= 0 ||
+        input.quality >= side(s.job.media.track) ||
+        !s.tracks.some((t) => side(t) === input.quality)
       )
-    )
-      throw bad();
+        throw bad();
+      if (s.state !== "ready") return { state: "skipped" };
+    } else {
+      const { episodes } = await this.source.detail(s.show);
+      const curr = episodes.find((e) => e.id === s.ep);
+      if (
+        !curr ||
+        !episodes.some(
+          (e) =>
+            e.id === input.episodeId &&
+            e.index === curr.index + 1 &&
+            e.available,
+        )
+      )
+        throw bad();
+    }
     const { media } = await this.select(
       s.show,
       input.episodeId,
       input.ability,
       input.quality,
     );
-    if (s.stop.signal.aborted || s.warm || s.expires <= Date.now())
+    if (
+      s.stop.signal.aborted ||
+      s.warm ||
+      s.expires <= Date.now() ||
+      (downshift && side(media.track) !== input.quality)
+    )
       return { state: "skipped" };
     let job;
     try {
-      job = this.store.attach(s.show, input.episodeId, media, true, s.request);
+      job = this.store.attach(
+        s.show,
+        input.episodeId,
+        media,
+        true,
+        s.request,
+        downshift ? s.job.retryBudget.used : 0,
+      );
     } catch {
       return { state: "skipped" };
     }
@@ -416,6 +444,34 @@ export class Sessions {
       expires: Math.min(s.expires, Date.now() + 30000),
     });
     job.ready.promise.catch(() => this.drop(id));
+    if (downshift) {
+      // Keep the active playback untouched until the candidate can actually
+      // serve its first page. A slow or failed download must not stop it.
+      const signal = AbortSignal.any([
+        s.stop.signal,
+        AbortSignal.timeout(8000),
+      ]);
+      const stopped = new Promise<never>((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), {
+          once: true,
+        });
+      });
+      try {
+        const reader = await Promise.race([job.ready.promise, stopped]);
+        await reader.wait(Math.min(reader.size, 256 * 1024) - 1, signal);
+        if (
+          signal.aborted ||
+          job.failure ||
+          s.warm !== id ||
+          s.expires <= Date.now()
+        )
+          throw unavailable();
+        return { id, state: "ready" };
+      } catch {
+        this.drop(id);
+        return { state: "skipped" };
+      }
+    }
     return { id, state: job.cacheHit ? "cached" : "preparing" };
   }
 }

@@ -253,3 +253,205 @@ test("a pending Range request gets the source fault and delay before the session
   });
   assert.equal(((await state.json()) as { state: string }).state, "failed");
 });
+
+function stages(t: import("node:test").TestContext) {
+  const root = mkdtempSync(join(tmpdir(), "hg-downshift-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const source = {
+    detail: async () => ({
+      episodes: [
+        { index: 1, id: "ep", available: true },
+        { index: 2, id: "next", available: true },
+      ],
+    }),
+    resolve: async () => [current, small, mid],
+  } as unknown as Source;
+  const incoming = Promise.withResolvers<Response>();
+  const store = new Store(root, async () => incoming.promise);
+  const sessions = new Sessions(source, store);
+  store.onFailure = (job) => sessions.failed(job);
+  const large = { ...current, cachedOnly: true };
+  const box = (type: string) =>
+    Buffer.concat([
+      Buffer.from([0, 0, 0, 12]),
+      Buffer.from(type),
+      Buffer.alloc(4),
+    ]);
+  const file = Buffer.concat([box("ftyp"), box("moov"), box("mdat")]);
+  writeFileSync(
+    join(
+      store.root,
+      hash(
+        ["show", "ep", large.track.trackId, large.track.resourceVersion].join(
+          ":",
+        ),
+      ) + ".mp4",
+    ),
+    file,
+  );
+  const open = { seriesId: "show", episodeId: "ep", quality: 720, ability };
+  const start = async () => {
+    const parent = await sessions.start("me", open, "first", () => true);
+    return {
+      parent,
+      request: {
+        ...open,
+        quality: 540,
+        sessionId: parent.sessionId,
+        downshift: true,
+      },
+    };
+  };
+  return { store, sessions, file, incoming, start };
+}
+test("a failed optional downshift does not close playback or leave a warm slot", async (t) => {
+  const { sessions, store, start, incoming } = stages(t);
+  const { parent, request } = await start();
+  const wait = sessions.prewarm("me", request);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(sessions.warming.size, 1);
+  assert.equal(sessions.count, 1);
+  incoming.reject(new Fault(503, "MEDIA_ENDPOINTS_FAILED", "failed", 2000));
+  assert.deepEqual(await wait, { state: "skipped" });
+  assert.equal(sessions.lookup("me", parent.sessionId, true).state, "ready");
+  assert.equal(sessions.warming.size, 0);
+  assert.equal(store.jobs.size, 1);
+  assert.equal(sessions.count, 1);
+});
+test("downshift requires a lower listed track for the same viewer, ready before atomic adoption", async (t) => {
+  const { sessions, store, start, incoming, file } = stages(t);
+  const { request, parent } = await start();
+  await assert.rejects(sessions.prewarm("other", request), { status: 404 });
+  for (const invalid of [
+    { quality: 720 },
+    { quality: 1080 },
+    { quality: 0 },
+    { quality: 520 },
+    { episodeId: "next" },
+    { downshift: false },
+  ])
+    await assert.rejects(sessions.prewarm("me", { ...request, ...invalid }), {
+      status: 400,
+    });
+  const wait = sessions.prewarm("me", request);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(sessions.count, 1);
+  assert.equal(sessions.warming.size, 1);
+  const job = Array.from(sessions.warming.values())[0].job;
+  let push!: ReadableStreamDefaultController<Uint8Array>;
+  const stream = new ReadableStream<Uint8Array>({
+    start(ctrl) {
+      push = ctrl;
+    },
+  });
+  incoming.resolve(
+    new Response(stream, {
+      headers: { "Content-Length": String(file.length) },
+    }),
+  );
+  push.enqueue(file.subarray(0, 10));
+  await job.ready.promise;
+  let returned = false;
+  void wait.then(() => {
+    returned = true;
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(returned, false);
+  push.enqueue(file.subarray(10));
+  push.close();
+  const result = await wait;
+  assert.equal(result.state, "ready");
+  assert.ok(result.id);
+  assert.equal(sessions.lookup("me", parent.sessionId, true).state, "ready");
+  const child = await sessions.start(
+    "me",
+    { ...request, previous: parent.sessionId, prewarmId: result.id },
+    "adopt",
+    () => true,
+  );
+  assert.equal(sessions.lookup("me", child.sessionId, true).job, job);
+  assert.equal(sessions.count, 1);
+  assert.equal(sessions.warming.size, 0);
+  assert.equal(store.counters.started, 1);
+  assert.equal(job.warm, 0);
+  assert.equal(job.watchers, 1);
+});
+test("closing the player while the lower track is pending cannot resurrect a session", async (t) => {
+  const { sessions, start, incoming } = stages(t);
+  const { request, parent } = await start();
+  const wait = sessions.prewarm("me", request);
+  await new Promise((resolve) => setImmediate(resolve));
+  sessions.release(sessions.lookup("me", parent.sessionId));
+  incoming.reject(new Fault(503, "MEDIA_CONNECT", "failed"));
+  assert.deepEqual(await wait, { state: "skipped" });
+  assert.equal(sessions.warming.size, 0);
+  assert.equal(sessions.count, 0);
+});
+
+test("unsupported ByteVC2 entries cannot be offered as HEVC or displace AVC", () => {
+  const item = (codec_type: string) => ({
+    main_url: primary,
+    video_meta: { definition: "720p", vwidth: 720, vheight: 1280, codec_type },
+  });
+  const list = (...codecs: string[]) =>
+    parseTracks(
+      JSON.stringify({
+        data: { ep: { video_model: { video_list: codecs.map(item) } } },
+      }),
+      "ep",
+    );
+  for (const codec of ["bytevc2", "vvc", "h266"]) {
+    assert.throws(() => list(codec), { status: 415, code: "UNSUPPORTED" });
+    assert.deepEqual(
+      list(codec, "h264").map((row) => row.codec),
+      ["h264"],
+    );
+  }
+});
+test("an expired media URL invalidates only its descriptor and opens the new version", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "hg-expired-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const replacement = video(720, backup, "rev2");
+  let selected = current;
+  const invalidated: string[] = [];
+  const source = {
+    detail: async () => ({ episodes: [{ id: "ep", available: true }] }),
+    resolve: async () => [selected],
+    invalidate: (ep: string, old?: Media) => {
+      assert.equal(ep, "ep");
+      assert.equal(old, current);
+      invalidated.push(old.track.resourceVersion);
+      selected = replacement;
+    },
+  } as unknown as Source;
+  const first = Promise.withResolvers<Response>();
+  const next = Promise.withResolvers<Response>();
+  const store = new Store(root, (m) => (m === current ? first : next).promise);
+  const sessions = new Sessions(source, store);
+  store.onFailure = (job) => sessions.failed(job);
+  const input = { seriesId: "show", episodeId: "ep", quality: 720, ability };
+  const p = await sessions.start("me", input, "first", () => true);
+  const old = sessions.lookup("me", p.sessionId).job;
+  first.resolve(new Response(null, { status: 410 }));
+  await assert.rejects(old.ready.promise, {
+    status: 410,
+    code: "MEDIA_EXPIRED",
+  });
+  assert.deepEqual(invalidated, ["rev1"]);
+  assert.equal(sessions.count, 0);
+  const q = await sessions.start(
+    "me",
+    { ...input, previous: p.sessionId, retryCount: 1 },
+    "replace",
+    () => true,
+  );
+  const fresh = sessions.lookup("me", q.sessionId);
+  assert.equal(q.resourceVersion, "rev2");
+  assert.equal(q.cacheHit, false);
+  assert.notEqual(fresh.job.key, old.key);
+  assert.equal(fresh.job.retryBudget.used, 1);
+  next.resolve(new Response(null, { status: 403 }));
+  await assert.rejects(fresh.job.ready.promise, { code: "MEDIA_DENIED" });
+  assert.deepEqual(invalidated, ["rev1"]);
+  assert.equal(sessions.count, 0);
+});

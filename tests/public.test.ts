@@ -226,3 +226,35 @@ test("anonymous sessions slide with activity, expire after 24 hours and can be r
   assert.equal((await touch(second.value)).statusCode, 204);
   assert.equal((await touch(first.value)).statusCode, 401);
 });
+
+test("only public cover images without a new cookie allow private browser caching", async (t) => {
+  for (const publicIp of [host, undefined]) {
+    const root = mkdtempSync(join(tmpdir(), "hg-cover-"));
+    const { app } = server({
+      root,
+      webRoot: root,
+      publicIp,
+      source: {
+        image: async () => ({ type: "image/png", data: Buffer.from([1]) }),
+      } as unknown as import("../apps/api/catalog/index.ts").Source,
+    });
+    t.after(async () => {
+      await app.close();
+      rmSync(root, { recursive: true, force: true });
+    });
+    const image = "/api/v1/images/cover";
+    const initial = await app.inject({ url: image, headers });
+    assert.equal(initial.statusCode, 200);
+    assert.equal(initial.headers["cache-control"], "private, no-store");
+    const [cookie] = initial.cookies;
+    const cookies = { [cookie.name]: cookie.value };
+    const next = await app.inject({ url: image, headers, cookies });
+    assert.equal(next.statusCode, 200);
+    assert.equal(
+      next.headers["cache-control"],
+      publicIp ? "private, max-age=300" : "private, no-store",
+    );
+    const api = await app.inject({ url, headers, cookies });
+    assert.equal(api.headers["cache-control"], "private, no-store");
+  }
+});

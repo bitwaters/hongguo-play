@@ -84,11 +84,12 @@ type Trace = (fields: Record<string, unknown>) => void;
 export class EndpointHistory {
   private recent = new Map<string, { score: number; until: number }>();
   note(host: string, connected: boolean) {
+    const prior = this.score(host);
     this.recent.delete(host);
     if (this.recent.size >= 128)
       this.recent.delete(this.recent.keys().next().value!);
     this.recent.set(host, {
-      score: connected ? 1 : -1,
+      score: connected ? 1 : prior < 0 ? -2 : -1,
       until: Date.now() + (connected ? 300000 : 90000),
     });
   }
@@ -280,6 +281,20 @@ export async function download(
           }
           if (alternate) {
             const backup = mediaTarget(alternate);
+            // A fresh failure plus two recent transport failures on the other
+            // host: let the player spend its next retry refreshing the source.
+            // Never skip an untried host or treat HTTP responses as outages.
+            if (
+              budget.used < 2 &&
+              backup.hostname !== u.hostname &&
+              history?.score(backup.hostname) === -2
+            )
+              throw new Fault(
+                503,
+                "MEDIA_BACKUP_COOLDOWN",
+                "备用媒体连接近期连续失败",
+                (budget.used + 1) * 1000,
+              );
             if (backup.href !== initial.href && (await retry("MEDIA_BACKUP"))) {
               initial = backup;
               firstConnection = "backup";

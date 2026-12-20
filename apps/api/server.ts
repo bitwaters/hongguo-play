@@ -334,6 +334,10 @@ export function server(o: Options = {}) {
   });
   app.get(prefix + "/images/:id", async (r, reply) => {
     const { type, data } = await source.image(get(r));
+    // Only public, URL-keyed cover images may be reused in this browser.
+    // Never cache cookies, errors, private galleries or playback responses.
+    if (o.publicIp && !reply.hasHeader("set-cookie"))
+      reply.header("Cache-Control", "private, max-age=300");
     return reply.type(type).send(data);
   });
   app.get(

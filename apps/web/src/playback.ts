@@ -389,6 +389,13 @@ export function engine(
       if (!v.ended) unWarm();
     });
     event("seeking", () => {
+      // Media keys and browser controls can bypass the page's seek handler.
+      // Preserve their pending target across an offline reconnect as well.
+      if (frame.value && !locating && Number.isFinite(v.currentTime)) {
+        locating = true;
+        seekSerial++;
+        seekTarget = seconds.value = v.currentTime;
+      }
       lastMove = performance.now();
       status.value = "正在定位画面";
       unWarm();
@@ -903,9 +910,66 @@ export function engine(
       lost,
     );
     if (!change || performance.now() < lock) return;
-    if (change.quality) void quality(change.quality, true);
+    if (change.quality) void prepareDownshift(change.quality, p, v);
     else if (stalled || change.slow) status.value = "正在缓冲，暂无更低画质";
     else status.value = "设备性能不足，暂无更低画质";
+  }
+  async function prepareDownshift(
+    value: number,
+    p: Playback,
+    v: HTMLVideoElement,
+  ) {
+    const ep = active.value;
+    if (
+      !ep ||
+      warmAttempted ||
+      warm ||
+      (navigator as any).connection?.saveData ||
+      (Number.isFinite(v.duration) && v.duration - v.currentTime < 10)
+    )
+      return;
+    lock = performance.now() + 30000;
+    const key = ++warmRev;
+    const generation = order;
+    try {
+      const result = await api<{ id?: string; state: string }>(
+        "prewarm",
+        "POST",
+        {
+          sessionId: p.sessionId,
+          episodeId: ep.id,
+          quality: value,
+          ability: capabilities(v, samples),
+          downshift: true,
+        },
+      );
+      if (!result.id) return;
+      if (
+        result.state !== "ready" ||
+        generation !== order ||
+        key !== warmRev ||
+        !live ||
+        session.value !== p ||
+        !frame.value ||
+        recovering ||
+        !wants ||
+        v.paused ||
+        v.seeking ||
+        v.ended ||
+        document.hidden ||
+        (Number.isFinite(v.duration) && v.duration - v.currentTime < 5) ||
+        (settings.value.quality &&
+          p.tracks.some((t) => side(t) === settings.value.quality))
+      ) {
+        drop("prewarm/" + result.id);
+        return;
+      }
+      warm = result.id;
+      warmFor = ep.id;
+      await quality(value, true);
+    } catch {
+      // Warming the lower track is optional. Keep playing the current one.
+    }
   }
   async function start(
     data: Details,

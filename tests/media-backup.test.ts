@@ -94,7 +94,7 @@ test("no extra attempts when both connections fail or budget is spent", async ()
     assert.equal(options.budget.used, Math.min(2, used + 1));
   }
 });
-test("only a failed pair invalidates the memo on connection errors", async () => {
+test("invalidate on connection errors only after a failed pair or backup cooldown", async () => {
   const invalidated: string[] = [];
   const source = {
     invalidate(id: string) {
@@ -109,10 +109,14 @@ test("only a failed pair invalidates the memo on connection errors", async () =>
     "MEDIA_WAIT",
     "MEDIA_TLS",
     "MEDIA_ENDPOINTS_FAILED",
+    "MEDIA_BACKUP_COOLDOWN",
   ]) {
     sessions.failed({ failure: new Fault(502, code, "test"), ep: code } as Job);
   }
-  assert.deepEqual(invalidated, ["MEDIA_ENDPOINTS_FAILED"]);
+  assert.deepEqual(invalidated, [
+    "MEDIA_ENDPOINTS_FAILED",
+    "MEDIA_BACKUP_COOLDOWN",
+  ]);
 });
 test("failure after a backup redirect is not an unreachable pair", async () => {
   const edge = "https://edge.fqnovelvod.com/file";
@@ -318,4 +322,69 @@ test("an alternate chosen first can only fall back once and never ignores Retry-
     })
   ).text();
   assert.deepEqual(bad.calls, [primary]);
+});
+test("a repeatedly unreachable backup reserves the next attempt for fresh metadata", async (t) => {
+  let now = 100;
+  t.mock.method(Date, "now", () => now);
+  const history = new EndpointHistory();
+  const host = new URL(backup).hostname;
+  for (const used of [0, 1]) {
+    history.note(host, false);
+    history.note(host, false);
+    const pair = mock(connectionError());
+    pair.options.budget.used = used;
+    await assert.rejects(
+      download(primary, signal, { ...pair.options, history }),
+      {
+        status: 503,
+        code: "MEDIA_BACKUP_COOLDOWN",
+        delay: (used + 1) * 1000,
+      },
+    );
+    assert.deepEqual(pair.calls, [primary]);
+    assert.equal(pair.options.budget.used, used);
+  }
+  for (const status of [403, 429]) {
+    const denied = mock(new Response(null, { status }));
+    await assert.rejects(
+      download(primary, signal, { ...denied.options, history }),
+      { code: status === 403 ? "MEDIA_DENIED" : "MEDIA_WAIT" },
+    );
+    assert.deepEqual(denied.calls, [primary]);
+  }
+  now += 90001;
+  const restored = mock(connectionError(), new Response("restored"));
+  const reply = await download(primary, signal, {
+    ...restored.options,
+    history,
+  });
+  assert.equal(await reply.text(), "restored");
+  assert.deepEqual(restored.calls, [primary, backup]);
+  assert.equal(history.score(host), 1);
+});
+test("a previous success clears failures and the last attempt never adds a retry", async () => {
+  const history = new EndpointHistory();
+  const host = new URL(backup).hostname;
+  for (const ok of [false, false, true, false]) history.note(host, ok);
+  assert.equal(history.score(host), -1);
+  const pair = mock(connectionError(), new Response("ok"));
+  assert.equal(
+    await (
+      await download(primary, signal, { ...pair.options, history })
+    ).text(),
+    "ok",
+  );
+  assert.deepEqual(pair.calls, [primary, backup]);
+  history.note(host, false);
+  history.note(host, false);
+  const last = mock(connectionError());
+  last.options.budget.used = 2;
+  await assert.rejects(
+    download(primary, signal, { ...last.options, history }),
+    {
+      code: "MEDIA_CONNECT",
+    },
+  );
+  assert.equal(last.options.budget.used, 2);
+  assert.deepEqual(last.calls, [primary]);
 });

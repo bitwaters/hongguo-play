@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {
+  type ObjectDirective,
   computed,
   nextTick,
   onActivated,
@@ -39,6 +40,40 @@ const rail = ref<HTMLElement>(),
   error = ref(false),
   loading = ref(false),
   failed = ref(new Set<string>());
+// Some browsers start all 24 native lazy loads before the first scroll.
+// Defer distant rows while keeping a small margin for smooth scrolling.
+const covers =
+  typeof IntersectionObserver === "undefined"
+    ? undefined
+    : new IntersectionObserver(
+        (entries, observer) => {
+          for (const { target, isIntersecting } of entries) {
+            const image = target as HTMLImageElement;
+            if (!isIntersecting || !image.isConnected || !image.dataset.cover)
+              continue;
+            observer.unobserve(image);
+            image.src = image.dataset.cover;
+          }
+        },
+        { rootMargin: "240px" },
+      );
+function observeCover(image: HTMLImageElement) {
+  const url = image.dataset.cover;
+  if (!url || image.getAttribute("src") === url) return;
+  if (!covers || image.loading === "eager") {
+    covers?.unobserve(image);
+    image.src = url;
+  } else {
+    image.removeAttribute("src");
+    covers.observe(image);
+  }
+}
+const vCover: ObjectDirective<HTMLImageElement> = {
+  mounted: observeCover,
+  updated: observeCover,
+  unmounted: (image) => covers?.unobserve(image),
+};
+onBeforeUnmount(() => covers?.disconnect());
 // KeepAlive moves the element into a detached container. A browser can reset
 // scrollLeft on detach, so capture it while the old route is still visible.
 let offset = 0;
@@ -131,7 +166,8 @@ function scroll(dir: number) {
           >
             <img
               v-if="item.cover && !failed.has(item.id)"
-              :src="(wide && item.hero) || item.cover"
+              v-cover
+              :data-cover="(wide && item.hero) || item.cover"
               :loading="i < 7 ? 'eager' : 'lazy'"
               @error="failed.add(item.id)"
               alt=""
