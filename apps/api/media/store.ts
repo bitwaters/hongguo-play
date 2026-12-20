@@ -569,7 +569,15 @@ export class Store {
     else j.watchers--;
     if (j.watchers + j.warm) return;
     if (!j.done) {
-      if (warm || !j.running || !this.grace) j.abort.abort();
+      if (!j.running) {
+        // A queued job has no fill() to settle its pending Range readers.
+        // Remove the exact job now, even when all download slots stay busy.
+        const i = this.queue.indexOf(j);
+        if (i >= 0) this.queue.splice(i, 1);
+        j.abort.abort();
+        j.ready.reject(j.abort.signal.reason);
+        j.done = true;
+      } else if (warm || !this.grace) j.abort.abort();
       else j.timer = setTimeout(() => j.abort.abort(), this.grace).unref();
     }
     this.retire(j);

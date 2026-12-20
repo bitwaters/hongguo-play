@@ -1,0 +1,177 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, readdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setImmediate, setTimeout } from "node:timers/promises";
+import type { Media, Source } from "../apps/api/catalog/index.ts";
+import { hash } from "../apps/api/common.ts";
+import { Store } from "../apps/api/media/store.ts";
+import { server } from "../apps/api/server.ts";
+
+async function drain(store: Store) {
+  for (let i = 0; i < 200 && store.load.length; i++) await setTimeout(10);
+  assert.equal(store.load.length, 0);
+}
+
+const video: Media = {
+  url: "",
+  track: {
+    codec: "h264",
+    trackId: "avc",
+    resourceVersion: "v1",
+    width: 720,
+    height: 1280,
+    bytes: 36,
+    bitrate: null,
+  },
+};
+const data = Buffer.concat(
+  ["ftyp", "moov", "mdat"].map((type) =>
+    Buffer.concat([
+      Buffer.from([0, 0, 0, 12]),
+      Buffer.from(type),
+      Buffer.alloc(4),
+    ]),
+  ),
+);
+const response = () =>
+  new Response(data, { headers: { "content-length": String(data.length) } });
+
+test("the last viewer leaving a queued download cancels waiting reads without affecting the next job", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "hg-queue-"));
+  const gate = Promise.withResolvers<void>();
+  const opened: string[] = [];
+  const store = new Store(root, async (media) => {
+    opened.push(media.url);
+    await gate.promise;
+    return response();
+  });
+  store.limit = 1;
+  store.reserve = 0;
+  t.after(async () => {
+    gate.resolve();
+    await drain(store);
+    rmSync(root, { force: true, recursive: true });
+  });
+  const attach = (ep: string) =>
+    store.attach("show", ep, { ...video, url: ep });
+  const first = attach("first"),
+    waiting = attach("second"),
+    other = attach("second"),
+    last = attach("third");
+  assert.equal(waiting, other);
+  assert.equal(store.queue.length, 2);
+  assert.throws(() => store.attach("show", "warm", video, true), {
+    status: 429,
+    code: "NO_SLOT",
+  });
+  store.detach(waiting);
+  assert.equal(store.queue.length, 2);
+  assert.equal(waiting.abort.signal.aborted, false);
+  const settled = waiting.ready.promise.then(
+    () => "ready",
+    (err) => err.name,
+  );
+  store.detach(other);
+  assert.equal(store.queue.length, 1);
+  assert.equal(store.queue[0], last);
+  assert.equal(
+    await Promise.race([settled, setImmediate("pending")]),
+    "AbortError",
+  );
+  assert.equal(store.jobs.has(waiting.key), false);
+  gate.resolve();
+  await Promise.all([first.ready.promise, last.ready.promise]);
+  await drain(store);
+  assert.deepEqual(opened, ["first", "third"]);
+  assert.equal(store.queue.length, 0);
+  store.detach(first);
+  store.detach(last);
+  assert.equal(store.jobs.size, 0);
+});
+
+test("storage pressure rejects only the new transfer, preserves active reads and admits a retry after recovery", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "hg-space-"));
+  const source = {
+    detail: async () => ({
+      episodes: ["playing", "next"].map((id) => ({ id, available: true })),
+    }),
+    resolve: async () => [video],
+  } as unknown as Source;
+  const { app, store, sessions } = server({
+    root,
+    source,
+    limit: 2,
+    open: async () => response(),
+    publicIp: "192.0.2.10",
+  });
+  t.after(async () => {
+    await app.close();
+    rmSync(root, { force: true, recursive: true });
+  });
+  const headers = {
+    host: "192.0.2.10",
+    origin: "https://192.0.2.10",
+    "x-real-ip": "198.51.100.10",
+  };
+  const [viewer] = (await app.inject({ url: "/api/v1/instance", headers }))
+    .cookies;
+  const cookies = { [viewer.name]: viewer.value };
+  const start = async (episodeId: string) => {
+    const r = await app.inject({
+      url: "/api/v1/playbacks",
+      method: "POST",
+      headers,
+      cookies,
+      payload: {
+        episodeId,
+        seriesId: "show",
+        quality: 720,
+        ability: { h264: true, soft: false, hevc: false, samples: [] },
+      },
+    });
+    assert.equal(r.statusCode, 200);
+    return r.json();
+  };
+  const read = (url: string) =>
+    app.inject({ url, headers: { ...headers, range: "bytes=0-11" }, cookies });
+  const check = async (path: string) => {
+    const r = await read(path);
+    assert.equal(r.statusCode, 206);
+    assert.deepEqual(r.rawPayload, data.subarray(0, 12));
+  };
+  writeFileSync(join(store.root, hash("show:playing:avc:v1") + ".mp4"), data);
+  const playing = await start("playing");
+  await check(playing.path);
+  for (const kind of ["reserve", "cap"] as const) {
+    store.reserve = 0;
+    store.cap = 1048576;
+    store[kind] = kind === "cap" ? data.length : Number.MAX_SAFE_INTEGER;
+    const rejected = await read((await start("next")).path);
+    assert.equal(rejected.statusCode, 507);
+    assert.equal(rejected.json().errorCode, "NO_SPACE");
+    assert.equal(sessions.count, 1);
+    assert.equal(store.jobs.size, 1);
+    assert.ok(readdirSync(store.root).every((f) => !f.endsWith(".part")));
+    await check(playing.path);
+  }
+  store.cap = 1048576;
+  store.reserve = 0;
+  const next = await start("next");
+  await check(next.path);
+  await check(playing.path);
+  assert.equal(sessions.count, 2);
+  for (const p of [playing, next]) {
+    const close = await app.inject({
+      url: "/api/v1/playbacks/" + p.sessionId,
+      method: "DELETE",
+      headers,
+      cookies,
+    });
+    assert.equal(close.statusCode, 204);
+  }
+  await drain(store);
+  assert.equal(sessions.count, 0);
+  assert.equal(store.jobs.size, 0);
+});
