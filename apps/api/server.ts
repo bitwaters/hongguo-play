@@ -62,7 +62,7 @@ export function server(o: Options = {}) {
   const source = o.source || production(),
     store = new Store(root, o.open);
   const sessions = new Sessions(source, store);
-  if (o.limit) sessions.limit = o.limit;
+  if (o.limit !== undefined) sessions.limit = o.limit || Infinity;
   // Share the API and media limits per visitor, independently of session IDs.
   const viewers = new WeakMap<
     FastifyRequest,
@@ -155,6 +155,7 @@ export function server(o: Options = {}) {
   const stats = setInterval(() => {
     refresh();
     try {
+      store.shedBackground();
       store.makeRoom(0);
     } catch {
       log({ event: "space-warning" });

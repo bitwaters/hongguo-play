@@ -2,6 +2,7 @@
 services:
   app:
     environment:
+      MEDIA_ORIGIN_PORT: ${MEDIA_ORIGIN_PORT:-18443}
       MEDIA_HK_IP: ${MEDIA_HK_IP:?Hong Kong Tailscale IPv4}
       MEDIA_SH_IP: ${MEDIA_SH_IP:?Shanghai Tailscale IPv4}
       MEDIA_HK_GB: ${MEDIA_HK_GB:-650}

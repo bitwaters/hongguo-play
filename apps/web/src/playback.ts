@@ -79,6 +79,7 @@ export function engine(
     selected = 0,
     live = false,
     retries = 0,
+    replayed = false,
     rebuilt = false,
     hasPlayed = false,
     seekTarget = 0,
@@ -606,6 +607,26 @@ export function engine(
           e.errorCode,
           Math.max(transport?.retry || 0, e.retryAfterMs || 0),
         );
+      } else if (
+        state.state === "ready" &&
+        frame.value &&
+        !replayed &&
+        wants &&
+        !decode &&
+        !nativeSilent &&
+        !state.awaitingBytes &&
+        !state.lastError &&
+        !transport?.retry &&
+        (!transport || [0, 500, 502, 503, 504].includes(transport.status)) &&
+        (transport || stalled || !!video.value?.error) &&
+        navigator.onLine
+      ) {
+        // This lease still points at the verified representation. Re-open the
+        // same Range endpoint once, keeping both quality and the pending seek.
+        replayed = true;
+        status.value = "正在从中断位置恢复";
+        selectPath(state, wasSoft);
+        return;
       } else if (transport) retry = transport;
       else if (
         !abnormal &&
@@ -664,10 +685,23 @@ export function engine(
       } else if (accessLost(e)) {
         fail(authMessage);
         return;
-      } else if (!navigator.onLine) {
+      } else if (
+        transport &&
+        (transport.retry ||
+          transport.status === 429 ||
+          (transport.status >= 400 && transport.status < 500))
+      ) {
+        retry = transport;
+      } else if (e instanceof ApiError && (e.retry || e.status === 429)) {
+        retry = e;
+      } else if (
+        !navigator.onLine ||
+        e instanceof TypeError ||
+        (e instanceof DOMException && e.name === "AbortError") ||
+        (e instanceof ApiError && e.status >= 500)
+      ) {
         retry = new ApiError(503, "网络中断", "NETWORK");
       } else if (transport) {
-        // A known media response still carries its own Retry-After.
         retry = transport;
       } else {
         fail("无法确认播放状态，请手动重试");
@@ -751,7 +785,8 @@ export function engine(
     // A slow but healthy stream can present its first frame during backoff.
     // Discard only the watchdog's speculative retry, never an explicit failure.
     if (
-      e.code === "INTERRUPTED" &&
+      (e.code === "INTERRUPTED" ||
+        (e.code === "NETWORK" && !media.signal.aborted)) &&
       (scheduledSeek !== seekSerial ||
         !wants ||
         (frame.value && lastMove > scheduledAt) ||
@@ -764,6 +799,18 @@ export function engine(
     }
     retries++;
     recovering = false;
+    if (
+      e.code === "NETWORK" &&
+      session.value &&
+      !media.signal.aborted &&
+      frame.value &&
+      !replayed
+    ) {
+      // A failed status request leaves the lease uncertain. Verify again
+      // after reconnect before creating a replacement session.
+      await recover(false, "", e);
+      return;
+    }
     if (e.status === 410) {
       const previous = url();
       session.value = undefined;
@@ -996,6 +1043,7 @@ export function engine(
     retries = 0;
     rebuilt = false;
     selected = settings.value.quality;
+    replayed = false;
     const record = library.value.progress[data.meta.id]?.[ep.id];
     seekTarget =
       seconds.value =

@@ -156,7 +156,20 @@ export class Store {
   private pauses = new WeakMap<Media, { until: number; status: number }>();
   jobs = new Map<string, Job>();
   queue: Job[] = [];
-  limit = number("DOWNLOAD_LIMIT", 3);
+  limit = number("DOWNLOAD_LIMIT", 0, 0) || Infinity;
+  get pressure() {
+    const memory = process.constrainedMemory();
+    return (
+      memory > 0 &&
+      (process.availableMemory() < memory * 0.15 ||
+        process.memoryUsage.rss() > memory * 0.85)
+    );
+  }
+  shedBackground() {
+    if (!this.pressure) return;
+    for (const j of this.load)
+      if (!j.watchers && !j.handles && !j.abort.signal.aborted) j.abort.abort();
+  }
   cap = number("CACHE_MIB", 4096) * MiB;
   reserve = number("MIN_FREE_MIB", 256, 0) * MiB;
   ttl = number("CACHE_HOURS", 72) * 3600000;
@@ -364,6 +377,9 @@ export class Store {
     }
     if (media.cachedOnly)
       throw new Fault(503, "SOURCE_COOLDOWN", "缓存已失效，稍后重试", 30000);
+    if (warm && this.pressure)
+      throw new Fault(503, "WARM_PAUSED", "内存紧张，暂缓预加载");
+    if (!warm) this.shedBackground();
     if (this.load.length >= this.limit) {
       if (warm) throw new Fault(429, "NO_SLOT", "暂无空闲下载名额");
       this.load.find((x) => !x.watchers && !x.handles)?.abort.abort();
@@ -583,7 +599,7 @@ export class Store {
         j.abort.abort();
         j.ready.reject(j.abort.signal.reason);
         j.done = true;
-      } else if (warm || !this.grace) j.abort.abort();
+      } else if (warm || !this.grace || this.pressure) j.abort.abort();
       else j.timer = setTimeout(() => j.abort.abort(), this.grace).unref();
     }
     this.retire(j);

@@ -9,8 +9,9 @@ if (process.env.GATEWAY_FILE && (!secret || secret.length < 32))
   throw Error("网关密钥配置无效");
 if (
   secret &&
-  (number("PLAY_LIMIT", 1) < 2 ||
-    number("PLAY_LIMIT", 1) > number("VERIFIED_LIMIT", 1))
+  number("PLAY_LIMIT", 0, 0) !== 0 &&
+  (number("PLAY_LIMIT", 0, 0) < 2 ||
+    number("PLAY_LIMIT", 0, 0) > number("VERIFIED_LIMIT", 1))
 )
   throw Error("多人容量未经核定");
 const { app } = server({

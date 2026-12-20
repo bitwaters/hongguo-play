@@ -175,3 +175,71 @@ test("storage pressure rejects only the new transfer, preserves active reads and
   assert.equal(sessions.count, 0);
   assert.equal(store.jobs.size, 0);
 });
+
+test("V2.1 admits eight viewers and starts four distinct cold downloads together", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "hg-open-"));
+  const gate = Promise.withResolvers<void>();
+  const ids = ["a", "b", "c", "d"];
+  const source = {
+    detail: async () => ({
+      episodes: ids.map((id) => ({ id, available: true })),
+    }),
+    resolve: async () => [video],
+  } as unknown as Source;
+  let requests = 0;
+  const { app, store, sessions } = server({
+    root,
+    source,
+    publicIp: "192.0.2.10",
+    open: async () => {
+      requests++;
+      await gate.promise;
+      return response();
+    },
+  });
+  t.after(async () => {
+    gate.resolve();
+    await app.close();
+    rmSync(root, { force: true, recursive: true });
+  });
+  const clients = await Promise.all(
+    Array.from({ length: 8 }, async (_, i) => {
+      const headers = {
+        host: "192.0.2.10",
+        origin: "https://192.0.2.10",
+        "x-real-ip": "198.51.100." + (i + 1),
+      };
+      const [v] = (await app.inject({ url: "/api/v1/instance", headers }))
+        .cookies;
+      const cookies = { [v.name]: v.value };
+      const r = await app.inject({
+        method: "POST",
+        url: "/api/v1/playbacks",
+        headers,
+        cookies,
+        payload: {
+          seriesId: "show",
+          episodeId: ids[i % 4],
+          quality: 720,
+          ability: { h264: true, soft: false, hevc: false, samples: [] },
+        },
+      });
+      assert.equal(r.statusCode, 200);
+      return { headers, cookies, url: r.json().path };
+    }),
+  );
+  for (let i = 0; i < 100 && requests < 4; i++) await setTimeout(10);
+  assert.equal(sessions.count, 8);
+  assert.equal(store.load.length, 4);
+  assert.equal(store.queue.length, 0);
+  assert.equal(requests, 4);
+  gate.resolve();
+  for (const c of clients) {
+    const r = await app.inject({
+      ...c,
+      headers: { ...c.headers, range: "bytes=0-11" },
+    });
+    assert.equal(r.statusCode, 206);
+    assert.deepEqual(r.rawPayload, data.subarray(0, 12));
+  }
+});

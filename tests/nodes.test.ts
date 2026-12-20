@@ -32,32 +32,57 @@ test("V2 chooses by CDN and throttles failed paths only on the same host", () =>
     assert.deepEqual(s.routes(h + "-x.qznovelvod.com"), ["sv", "hk", "sh"]);
   s.note("hk", media, 3000, false, 500);
   assert.equal(s.routes(media, false, 550)[0], "sh");
-  assert.equal(s.routes(media, true, 550).includes("sh"), false);
+  assert.equal(s.routes(media, true, 550).includes("sh"), true);
   assert.equal(s.routes(media, false, 91000)[0], "hk");
   s.note("hk", media, 3000, true);
   assert.equal(s.routes(media)[0], "sh");
   s.update("sh", { ...alive("sh"), active: 1 });
-  assert.equal(s.routes(media).includes("sh"), false);
+  assert.equal(s.routes(media).includes("sh"), true);
 });
-test("V2 stops using offline nodes and prolonged relays, recovers on direct health", () => {
+test("V2 skips offline nodes, deprioritizes relays, verifies recovery", () => {
   const s = new Scheduler();
   s.update("hk", alive("hk", "relay"), 1000);
   s.update("sh", alive("sh", "offline"), 1000);
-  assert.deepEqual(s.routes(media, false, 32000), ["sv"]);
+  assert.deepEqual(s.routes(media, false, 32000), ["sv", "hk"]);
   s.update("hk", alive("hk"), 33000);
   assert.deepEqual(s.routes(media, false, 34000), ["hk", "sv"]);
   s.update("sh", alive("sh"), 34000);
+  assert.equal(s.state("sh"), "probing");
+  s.update("sh", alive("sh"), 34500);
   assert.deepEqual(s.routes(media, false, 35000), ["hk", "sh", "sv"]);
   assert.deepEqual(s.routes(media, false, 80000), ["sv"]);
 });
-test("V2 avoids warm downloads in Shanghai and honors the Hong Kong monthly meter", () => {
+test("V2.1 monthly alerts and busy meters never cap routes", () => {
   const s = new Scheduler(1, true);
-  s.update("hk", { ...alive("hk"), to_sv: 430000000 });
-  assert.deepEqual(s.routes(media, true), ["sv"]);
-  s.update("hk", { ...alive("hk"), to_sv: 480000000 });
-  assert.equal(s.routes(media).at(-1), "hk");
+  s.update("hk", {
+    ...alive("hk"),
+    to_sv: 515000000,
+    active: 35,
+    mbps: 100,
+    cap: 0,
+    limit: 0,
+    unlimited: true,
+  });
+  s.update("sh", { ...alive("sh"), active: 10, mbps: 5.8 });
+  assert.equal(s.usage(), 1.03);
+  assert.deepEqual(s.routes(media), ["hk", "sh", "sv"]);
+  assert.deepEqual(s.routes(media, true), ["hk", "sv", "sh"]);
+  assert.throws(() => s.update("hk", { ...alive("hk"), limit: 0 }));
+  s.note("hk", media, 300, true);
+  s.throughput("hk", media, 0.4);
+  assert.equal(s.routes(media)[0], "sh");
+});
+test("V2.1 gateway outages need two misses and two healthy probes", () => {
+  const s = new Scheduler();
   s.update("hk", alive("hk"));
-  assert.deepEqual(s.routes(media, true), ["hk", "sv"]);
+  s.miss("hk");
+  assert.deepEqual(s.routes(media), ["sh", "sv", "hk"]);
+  s.miss("hk");
+  assert.deepEqual(s.routes(media), ["sh", "sv"]);
+  s.update("hk", alive("hk"));
+  assert.deepEqual(s.routes(media), ["sh", "sv", "hk"]);
+  s.update("hk", alive("hk"));
+  assert.equal(s.routes(media)[0], "hk");
 });
 
 const driver = (j: Journey, budget = { used: 0 }, p = new AbortController()) =>
@@ -173,4 +198,16 @@ test("CONNECT busy can fall back but gateway policy denial cannot", async (t) =>
   status = 403;
   await assert.rejects(driver(create()));
   assert.deepEqual(calls, ["hk", "sh", "hk"]);
+});
+
+test("V2.1 a broken body releases the pinned route for guarded resume", async () => {
+  const seen: Route[] = [];
+  const j = make(async (role) => {
+    seen.push(role);
+    return new Response("data");
+  });
+  await (await driver(j)).text();
+  j.interrupted(media);
+  await (await driver(j, { used: 1 })).text();
+  assert.deepEqual(seen, ["hk", "sh"]);
 });

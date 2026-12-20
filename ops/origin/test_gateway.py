@@ -5,7 +5,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from gateway import Gateway, Traffic, addresses, target, ROLES
+from gateway import Gateway, Traffic, addresses, target
 
 
 class Tests(unittest.IsolatedAsyncioTestCase):
@@ -63,23 +63,28 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         w.close()
         self.assertEqual(self.g.opened,0)
 
-    async def test_cap_meter_and_busy(self):
-        self.assertEqual(ROLES["hk"],(5,40))
-        r,w=await self.request()
-        self.assertIn(b"200",await r.readuntil(b"\r\n\r\n"))
-        busy,other=await self.request()
-        self.assertIn(b"503",await busy.read())
-        other.close()
-        check,client=await self.request(b"GET /health HTTP/1.1")
-        self.assertEqual(json.loads((await check.read()).split(b"\r\n\r\n")[1])["active"],1)
-        client.close()
-        start=time.monotonic()
-        w.write(b'x')
-        self.assertEqual(len(await r.read()),500000)
-        self.assertGreaterEqual(time.monotonic()-start,.99)
-        w.close()
-        self.assertEqual(Traffic(self.path).current(),dict(to_sv=500000,from_sv=1))
-        self.assertEqual(self.g.active,0)
+    async def test_unlimited(self):
+        for role, count in (("hk", 6), ("sh", 2)):
+            self.g.role = role
+            clients = await asyncio.gather(*(self.request() for _ in range(count)))
+            for r, w in clients:
+                self.assertIn(b"200", await r.readuntil(b"\r\n\r\n"))
+            check, client = await self.request(b"GET /health HTTP/1.1")
+            stats = json.loads((await check.read()).split(b"\r\n\r\n")[1])
+            self.assertEqual((stats["active"], stats["limit"], stats["cap"], stats["unlimited"]),
+                             (count, 0, 0, True))
+            client.close()
+            start = time.monotonic()
+            for r, w in clients:
+                w.write(b'x')
+            data = await asyncio.gather(*(r.read() for r, w in clients))
+            self.assertEqual([len(d) for d in data], [500000] * count)
+            if role == "sh":
+                self.assertLess(time.monotonic()-start, 1.7)  # old bucket required 2s
+            for r, w in clients:
+                w.close()
+            self.assertEqual(self.g.active, 0)
+        self.assertEqual(Traffic(self.path).current(), dict(to_sv=4000000, from_sv=8))
 
 
 if __name__=="__main__":

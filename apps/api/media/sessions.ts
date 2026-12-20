@@ -43,7 +43,7 @@ export class Sessions {
   warming = new Map<string, Warm>();
   store: Store;
   source: Source;
-  limit = number("PLAY_LIMIT", 1);
+  limit = number("PLAY_LIMIT", 0, 0) || Infinity;
   lease = number("LEASE_MS", 90000);
   private readonly failedRetention = number("FAILED_SESSION_MS", 60000, 60000);
   pending = 0;
@@ -386,6 +386,7 @@ export class Sessions {
     if (
       s.warm ||
       this.source.canPrewarm?.() === false ||
+      this.store.pressure ||
       this.store.load.length >= this.store.limit ||
       this.store.queue.length
     )

@@ -12,7 +12,7 @@ import time
 TAILNET = ipaddress.ip_network("100.64.0.0/10")
 LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 VOD = re.compile(rf"(?:{LABEL}\.)*(?:qznovelvod|fqnovelvod|douyinvod)\.com|{LABEL}\.(?:bdcgslb|vegslb)\.com")
-ROLES = {"hk": (5, 40), "sh": (1, 4)}
+ROLES = {"hk", "sh"}
 
 
 def target(line):
@@ -48,18 +48,6 @@ async def connect(host):
             except OSError:
                 continue
         raise OSError("connect failed")
-
-
-class Rate:
-    """Shared across all tunnels. Reserve one chunk at a time in event-loop order."""
-    def __init__(self, mbps):
-        self.per_second = mbps * 125000
-        self.next = 0
-
-    async def wait(self, n):
-        now = time.monotonic()
-        self.next = max(self.next, now) + n / self.per_second
-        await asyncio.sleep(self.next - now)
 
 
 def month():
@@ -100,9 +88,9 @@ def link_state():
 class Gateway:
     def __init__(self, role, peer, traffic, dial=connect):
         self.role, self.peer, self.traffic, self.dial = role, peer, traffic, dial
-        self.limit, self.mbps = ROLES[role]
-        self.rate = Rate(self.mbps)
-        self.active = self.opened = self.failed = self.busy = 0
+        if role not in ROLES:
+            raise ValueError("invalid role")
+        self.active = self.opened = self.failed = self.interrupted = 0
         self.last = (time.monotonic(), self.traffic.current()["to_sv"])
         self.speed = 0
 
@@ -111,9 +99,9 @@ class Gateway:
         if now - self.last[0] > 1:
             self.speed = round(max(0, n - self.last[1]) / (now - self.last[0]) / 125000, 3)
             self.last = now, n
-        return dict(role=self.role, path=link_state(), active=self.active, limit=self.limit,
-                    opened=self.opened, failed=self.failed, busy=self.busy,
-                    mbps=self.speed, cap=self.mbps, month=month(), **self.traffic.current())
+        return dict(role=self.role, path=link_state(), active=self.active, limit=0, unlimited=True,
+                    opened=self.opened, failed=self.failed, interrupted=self.interrupted,
+                    mbps=self.speed, cap=0, month=month(), **self.traffic.current())
 
     async def pipe(self, reader, writer, key):
         while True:
@@ -121,8 +109,6 @@ class Gateway:
                 data = await reader.read(32768)
                 if not data:
                     return
-                if key == "to_sv":
-                    await self.rate.wait(len(data))
                 writer.write(data)
                 self.traffic.add(key, len(data))
                 await writer.drain()
@@ -145,9 +131,6 @@ class Gateway:
             host = target(line)
             if not host:
                 return await reply(403)
-            if self.active >= self.limit:
-                self.busy += 1
-                return await reply(503)
             reserved = True
             self.active += 1
             try:
@@ -164,7 +147,9 @@ class Gateway:
             tasks = [asyncio.create_task(self.pipe(reader, upstream, "from_sv")),
                      asyncio.create_task(self.pipe(remote, writer, "to_sv"))]
             try:
-                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED, timeout=135)
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED, timeout=135)
+                if not done or any(t.exception() for t in done):
+                    self.interrupted += 1
             finally:
                 for task in tasks:
                     task.cancel()
@@ -189,7 +174,7 @@ async def main():
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"tailscale0\0")
-    sock.bind((str(bind), 18443))
+    sock.bind((str(bind), int(os.getenv("ORIGIN_PORT", "18443"))))
     server = await asyncio.start_server(gateway.handle, sock=sock, limit=8192)
     shutdown = asyncio.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):

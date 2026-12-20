@@ -1,7 +1,7 @@
 import { isIPv4 } from "node:net";
 import { Readable } from "node:stream";
 import { ProxyAgent } from "undici";
-import { Fault, hash } from "../common.ts";
+import { Fault, hash, number } from "../common.ts";
 
 export type Route = "sv" | "hk" | "sh";
 type Remote = Exclude<Route, "sv">;
@@ -10,6 +10,7 @@ type Health = {
   role: Remote;
   path: string;
   active: number;
+  unlimited?: boolean;
   limit: number;
   mbps: number;
   cap: number;
@@ -22,8 +23,8 @@ type Outcome = {
   ms: number;
   failures: number;
   until: number;
-  ok: number;
-  attempts: number;
+  loss: number;
+  throughput?: number;
 };
 export type Send = (
   route: Route,
@@ -39,7 +40,9 @@ function address(ip: string) {
     +ip.split(".")[1] > 127
   )
     throw Error("Invalid Tailscale IPv4");
-  return "http://" + ip + ":18443";
+  const port = number("MEDIA_ORIGIN_PORT", 18443);
+  if (port > 65535) throw Error("Invalid origin port");
+  return "http://" + ip + ":" + port;
 }
 
 // fetch() discards CONNECT rejection codes. Keep them distinct from HTTP
@@ -74,6 +77,13 @@ export async function tunnelRequest(
 export class Scheduler {
   readings = new Map<Remote, Reading>();
   history = new Map<string, Outcome>();
+  private probes = new Map<Remote, "suspect" | "offline" | "probing">();
+  miss(role: Remote) {
+    this.probes.set(role, this.probes.has(role) ? "offline" : "suspect");
+  }
+  state(role: Remote) {
+    return this.probes.get(role) ?? this.readings.get(role)?.path ?? "unknown";
+  }
   readonly quota: number;
   readonly double: boolean;
   constructor(gb = 650, bidirectional = true) {
@@ -87,10 +97,14 @@ export class Scheduler {
       ![h.active, h.limit, h.mbps, h.cap, h.to_sv, h.from_sv].every(
         (x) => Number.isFinite(x) && x >= 0,
       ) ||
-      !h.limit ||
-      !h.cap
+      !["direct", "relay", "idle", "unknown", "offline"].includes(h.path) ||
+      (h.unlimited === true ? h.limit !== 0 || h.cap !== 0 : !h.limit || !h.cap)
     )
       throw Error("Invalid origin health");
+    if (h.path === "offline") this.probes.set(role, "offline");
+    else if (this.probes.get(role) === "offline")
+      this.probes.set(role, "probing");
+    else this.probes.delete(role);
     this.readings.set(role, {
       ...h,
       at: now,
@@ -109,19 +123,19 @@ export class Scheduler {
       let n = plan.indexOf(role) * 100;
       if (role !== "sv") {
         const h = this.readings.get(role);
-        if (warm && (role === "sh" || this.usage() >= 0.85)) return Infinity;
-        if (role === "hk" && this.usage() >= 0.95) n += 500;
-        if (h) {
-          if (now - h.at > 40000 || h.path === "offline" || h.active >= h.limit)
-            return Infinity;
-          if (h.relaySince && now - h.relaySince > 30000) return Infinity;
-          if (h.path === "relay" || h.mbps >= h.cap * 0.9) n += 250;
-        }
+        const state = this.state(role);
+        if (state === "offline" || (h && now - h.at > 40000)) return Infinity;
+        if (state === "suspect" || state === "probing") n += 350;
+        if (h?.path === "relay")
+          n += h.relaySince && now - h.relaySince > 30000 ? 350 : 150;
+        // Prefer other paths for speculation on the slow physical uplink.
+        if (warm && role === "sh") n += 200;
       }
       const s = this.history.get(role + ":" + host);
       if (s && s.until > now) {
-        if (s.failures) n += 350 * s.failures;
-        else if (s.ms > 2200) n += 150;
+        n += s.loss * 200 + Math.min(3, s.failures) * 220;
+        if (s.ms > 2200) n += 150;
+        if (s.throughput) n += Math.min(220, 160 / s.throughput);
       }
       return n;
     };
@@ -140,10 +154,26 @@ export class Scheduler {
       ms: fresh && ok && !old.failures ? old.ms * 0.6 + ms * 0.4 : ms,
       failures: ok ? 0 : (fresh ? old.failures : 0) + 1,
       until: now + (ok ? 300000 : 90000),
-      attempts: (old?.attempts ?? 0) + 1,
-      ok: (old?.ok ?? 0) + Number(ok),
+      loss: (fresh ? old.loss * 0.65 : 0) + (ok ? 0 : 0.35),
+      throughput: fresh ? old.throughput : undefined,
     });
   }
+  throughput(role: Route, host: string, mbps: number) {
+    const item = this.history.get(role + ":" + host);
+    if (item && mbps > 0 && Number.isFinite(mbps))
+      item.throughput = item.throughput
+        ? item.throughput * 0.6 + mbps * 0.4
+        : mbps;
+  }
+}
+
+export function originAgent(uri: string) {
+  return new ProxyAgent({
+    uri,
+    pipelining: 0,
+    proxyTls: { timeout: 2200 },
+    requestTls: { timeout: 3000 },
+  });
 }
 
 class Fleet extends Scheduler {
@@ -157,15 +187,10 @@ class Fleet extends Scheduler {
     if (hk === sh || process.env.https_proxy)
       throw Error("Conflicting media nodes/proxy");
     this.urls = { hk: address(hk), sh: address(sh) };
-    const agent = (uri: string) =>
-      new ProxyAgent({
-        uri,
-        pipelining: 0,
-        connections: 5,
-        proxyTls: { timeout: 1500 },
-        requestTls: { timeout: 3000 },
-      });
-    this.agents = { hk: agent(this.urls.hk), sh: agent(this.urls.sh) };
+    this.agents = {
+      hk: originAgent(this.urls.hk),
+      sh: originAgent(this.urls.sh),
+    };
     const poll = () => {
       for (const role of ["hk", "sh"] as const) void this.poll(role);
     };
@@ -173,7 +198,8 @@ class Fleet extends Scheduler {
     setInterval(poll, 12000).unref();
   }
   async poll(role: Remote) {
-    const previous = this.readings.get(role);
+    const previous = this.state(role);
+    const start = performance.now();
     try {
       const r = await fetch(this.urls[role] + "/health", {
         redirect: "error",
@@ -182,33 +208,20 @@ class Fleet extends Scheduler {
       if (!r.ok) throw Error();
       this.update(role, (await r.json()) as Health);
     } catch {
-      this.readings.set(role, {
-        role,
-        active: 0,
-        limit: 1,
-        mbps: 0,
-        cap: 1,
-        to_sv: previous?.to_sv ?? 0,
-        from_sv: 0,
-        month: previous?.month ?? "",
-        at: Date.now(),
-        path: "offline",
-        relaySince: 0,
-      });
+      this.miss(role);
     }
-    const current = this.readings.get(role)!;
+    const current = this.state(role);
+    const h = this.readings.get(role);
     const level = [95, 85, 70].find((x) => this.usage() * 100 >= x) ?? 0;
-    if (
-      current.path !== previous?.path ||
-      (role === "hk" && level !== this.level)
-    ) {
+    if (current !== previous || (role === "hk" && level !== this.level)) {
       console.info(
         JSON.stringify({
           event: "origin_health",
           role,
-          path: current.path,
-          limit: current.limit,
-          mbps: current.mbps,
+          path: current,
+          probeMs: Math.round(performance.now() - start),
+          unlimited: h?.unlimited === true,
+          mbps: h?.mbps,
           usageWarning: level,
         }),
       );
@@ -222,7 +235,7 @@ export const fleet =
     ? new Fleet(process.env.MEDIA_HK_IP ?? "", process.env.MEDIA_SH_IP ?? "")
     : undefined;
 
-// Only a network failure before the first payload can choose another path.
+// Each fresh connection attempt can change paths only on network failure.
 // Never retry an HTTP denial, certificate error or invalid address via another node.
 function transient(e: unknown) {
   const cause = (e as any)?.cause ?? e;
@@ -260,7 +273,10 @@ async function firstChunk(response: Response) {
 
 export class Journey {
   private pinned?: Route;
-  private readonly deadline: number;
+  private deadline: number;
+  private readonly total: number;
+  private started = 0;
+  private bytes = 0;
   private readonly scheduler: Scheduler;
   private readonly send: Send;
   private readonly warm: boolean;
@@ -278,11 +294,38 @@ export class Journey {
     this.send = send;
     this.warm = warm;
     this.trace = trace;
+    this.total = total;
     this.deadline = performance.now() + total;
     this.perTry = perTry;
   }
-  // A whole redirect chain uses one exit. HTTP retries and validated resumes
-  // stay on the same exit even if live health scores have changed.
+  // A redirect chain or HTTP retry stays pinned. A broken body can release
+  // the exit for a guarded Range resume, never for a parallel download.
+  interrupted(host: string) {
+    if (!this.pinned) return;
+    this.scheduler.note(
+      this.pinned,
+      host,
+      performance.now() - this.started,
+      false,
+    );
+    this.trace({
+      stage: "route-stall",
+      route: this.pinned,
+      host: hash(host).slice(0, 12),
+    });
+    this.pinned = undefined;
+    this.deadline = performance.now() + this.total;
+  }
+  payload(host: string, n: number) {
+    if (!this.pinned) return;
+    this.bytes += n;
+    const ms = performance.now() - this.started;
+    if (ms >= 1000 && this.bytes >= 65536) {
+      this.scheduler.throughput(this.pinned, host, (this.bytes * 0.008) / ms);
+      this.bytes = 0;
+      this.started = performance.now();
+    }
+  }
   async run(
     host: string,
     parent: AbortSignal,
@@ -327,6 +370,8 @@ export class Journey {
         });
         const ready = await firstChunk(response);
         this.pinned = route;
+        this.started = performance.now();
+        this.bytes = 0;
         const ms = Math.round(performance.now() - start);
         if (ready.status === 200) this.scheduler.note(route, host, ms, true);
         this.trace({

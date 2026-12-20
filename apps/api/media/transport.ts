@@ -71,12 +71,10 @@ const request: Request = (url, options) => {
   agent ??= fleet
     ? new Agent({
         connect: { lookup: publicLookup, timeout: 2500 },
-        connections: 3,
       })
     : new EnvHttpProxyAgent({
         connect: { lookup: publicLookup, timeout: 10000 },
-        connections: 3,
-        // Keep a small pool alive between episodes if the origin allows it.
+        // Reuse idle connections between episodes if the origin allows it.
         keepAliveTimeout: 150000,
         keepAliveMaxTimeout: 150000,
       });
@@ -522,6 +520,7 @@ export async function download(
               throw new Fault(502, "MEDIA_SHORT", "媒体传输不完整");
           } catch (e) {
             const f = problem(e, signal, "read");
+            if (!signal.aborted) journey?.interrupted(initial.hostname);
             void reader.cancel().catch(() => {});
             if (
               signal.aborted ||
@@ -570,6 +569,7 @@ export async function download(
               chunk.length >= overlap
                 ? Buffer.from(chunk.subarray(-overlap))
                 : Buffer.concat([tail, chunk]).subarray(-overlap);
+          journey?.payload(initial.hostname, chunk.length);
           delivered += chunk.length;
           controller.enqueue(chunk);
           return;

@@ -14,7 +14,9 @@ fi
 test "$(docker image inspect "$base" --format '{{.Id}}')" = "$expected"
 image=hongguo-origin:$(git rev-parse --short HEAD)
 docker build --pull=false --network=none -t "$image" ops/origin
-systemctl link "$PWD/ops/origin/hongguo-link@.service"
+if ! test /etc/systemd/system/hongguo-link@.service -ef "$PWD/ops/origin/hongguo-link@.service"; then
+  systemctl link "$PWD/ops/origin/hongguo-link@.service"
+fi
 systemctl daemon-reload
 systemctl enable "hongguo-link@$peer.service"
 systemctl restart "hongguo-link@$peer.service"

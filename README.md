@@ -51,7 +51,7 @@ curl -fsSI "http://${PUBLIC_IP}:3100/"
 
 如需直接为公网 IP 签发 HTTPS 证书，确认外部可以连通 TCP 443 后，给上面的两条 Compose 命令追加第三份配置文件（放在子命令前）`-f compose.public-tls.yaml`。Caddy 通过 TCP 443 向 Let's Encrypt 申请并自动续签短期 IP 证书。保留 `certificates` 卷，保持 443 可达，首次签发后用 `curl -fsSI "https://${PUBLIC_IP}/"` 和浏览器验证证书及播放。两种协议的会话和浏览器存储相互隔离。
 
-公网配置中的 `PUBLIC_PLAY_LIMIT` 默认为 5 个活跃会话，下载仍受 `DOWNLOAD_LIMIT` 限制。按目标机实测调整，并在更新和回退时沿用两份 Compose 配置。仅修改 Caddyfile 时要重建 `public` 容器以重新载入配置。
+V2.1 公网配置默认使用 `PUBLIC_PLAY_LIMIT=0` 和 `DOWNLOAD_LIMIT=0`，播放和下载均不限名额。旧环境中的正整数仍然生效。更新时核对最终 Compose 配置。三节点部署另见[回源和监测说明](docs/media-nodes.md)。仅修改 Caddyfile 时要重建 `public` 容器以重新载入配置。
 
 公网模式下 `FAILED_SESSION_MS` 默认为 90000 毫秒，给等待 60 秒后重试的浏览器留出网络延迟余量。失败时立即释放播放名额和媒体引用，仅保留失败会话记录供原访客重试。正常关闭和过期会话仍保留 60 秒。
 
@@ -87,7 +87,7 @@ curl -fsSI "http://${PUBLIC_IP}:3100/"
 | `PLAYBACK_RECOVERY` | refresh | 主备连接故障后按原通道重新取源。可选 single 仅在 kid 的符合条件的重试中使用单集接口。单集接口返回空数据后暂停新调用 5 分钟，后续恢复使用原接口 |
 | `CACHE_MIB`、`CACHE_HOURS` | 4096、72 | 服务端缓存上限与保留时间 |
 | `MIN_FREE_MIB` | 256 | 磁盘预留量。空间不足时先检查卷和 Docker 存储 |
-| `PLAY_LIMIT`、`DOWNLOAD_LIMIT` | 1、3 | 同时播放的会话数和服务端下载并发上限 |
+| `PLAY_LIMIT`、`DOWNLOAD_LIMIT` | 0、0 | 默认不限播放和下载并发，正整数可启用旧上限 |
 | `API_RPM`、`MEDIA_RPM`、`STATE_RPM` | 180、1200、180 | 每分钟业务、媒体和状态请求预算 |
 | `LOG_LEVEL` | info | 可选 warn 或 silent。排查问题时先核对容器状态和告警 |
 
@@ -121,7 +121,7 @@ docker compose ps
 1. 使用 Node.js 24 执行 [访问管理工具](ops/access.mjs)。为新部署设置私有的绝对路径 `ACCESS_DIR`，在终端中导出该变量，并在 Compose 的本机配置中使用同一个路径。首次执行 `node ops/access.mjs init`，已有目录不要重复初始化。
 2. 将匹配域名的证书链和私钥分别放入 `$ACCESS_DIR/tls/cert.pem` 与 `$ACCESS_DIR/tls/key.pem`。保持凭据根目录仅所有者可进入，确保容器内 node 用户有权读取挂载文件。
 3. 在受保护终端执行 `node ops/access.mjs grant 用户代号`。工具只显示一次随机口令。使用 `rotate` 更换口令，使用 `revoke` 撤销单个用户。避免把输出写入日志。
-4. 在 `.env` 中按实际测得的容量设置 `VERIFIED_LIMIT` 和 `PLAY_LIMIT`，需要满足 `2 ≤ PLAY_LIMIT ≤ VERIFIED_LIMIT`。确认 `HTTPS_BIND` 和 `HTTPS_PORT`，保持回环地址直至准备好安全入口。
+4. 仅在启用正整数播放上限时设置 `VERIFIED_LIMIT` 和 `PLAY_LIMIT`，需要满足 `2 ≤ PLAY_LIMIT ≤ VERIFIED_LIMIT`。确认 `HTTPS_BIND` 和 `HTTPS_PORT`，保持回环地址直至准备好安全入口。
 5. 先构建相同版本的应用镜像。网关部署、检查、停止和回退均需同时指定两份 Compose 文件。
 
 ~~~bash
@@ -165,6 +165,6 @@ IMAGE="$IMAGE" bash ops/https-check/check.sh < "$SAMPLE"
 
 脚本会在缺少指定版本时拉取固定摘要的 Nginx 镜像。两个临时容器仅共享断网的回环网络，不发布端口，不挂载生产数据。测试客户端和模拟边缘分别校验 HTTPS 证书及主机名。Nginx 引用项目的分段配置，测试专用站点只使用模拟地址和临时证书，不能作为真实站点配置。
 
-检查内容包括五路在播、三个下载名额、排队退出、预热让位、超限等待、释放重入、磁盘预留、缓存上限和 Range 响应。各类请求在独立的分钟窗口里按默认配额计数，超过上限须返回 429，待下一窗口再确认恢复。运行约两分钟。通过只能证明本机隔离链路的行为，公网回源证书和 Cloudflare 模式需要单独核实。
+此脚本显式启用旧上限，用于验证回退。检查内容包括五路在播、三个下载名额、排队退出、预热让位、超限等待、释放重入、磁盘预留、缓存上限和 Range 响应。各类请求在独立的分钟窗口里按默认配额计数，超过上限须返回 429，待下一窗口再确认恢复。运行约两分钟。通过只能证明本机隔离链路的行为，公网回源证书和 Cloudflare 模式需要单独核实。
 
 三节点模式的安装、限速、健康检查和回退见[三节点回源部署](docs/media-nodes.md)。

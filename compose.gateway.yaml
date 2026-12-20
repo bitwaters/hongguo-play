@@ -3,7 +3,7 @@ services:
     ports: !reset []
     environment:
       GATEWAY_FILE: /run/bridge/key
-      VERIFIED_LIMIT: ${VERIFIED_LIMIT:?必须填写核定上限}
+      VERIFIED_LIMIT: ${VERIFIED_LIMIT:-1}
     volumes:
       - ${ACCESS_DIR:-./.data/access}/bridge:/run/bridge:ro
   gateway:
