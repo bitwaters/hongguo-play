@@ -1,0 +1,176 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  Journey,
+  Scheduler,
+  type Send,
+  type Route,
+} from "../apps/api/media/nodes.ts";
+
+const media = "v5-reading-video-b.qznovelvod.com";
+const alive = (role: "hk" | "sh", path = "direct") => ({
+  role,
+  path,
+  active: 0,
+  limit: role === "sh" ? 1 : 5,
+  mbps: 0,
+  cap: 4,
+  to_sv: 0,
+  from_sv: 0,
+  month: "test",
+});
+
+test("V2 chooses by CDN and throttles failed paths only on the same host", () => {
+  const s = new Scheduler();
+  for (const h of [
+    media,
+    "v26-reading-videocdn302.qznovelvod.com",
+    "v5-ex-reading-video-a.qznovelvod.com",
+  ])
+    assert.deepEqual(s.routes(h), ["hk", "sh", "sv"]);
+  for (const h of ["v3", "v11", "v9", "v6", "other"])
+    assert.deepEqual(s.routes(h + "-x.qznovelvod.com"), ["sv", "hk", "sh"]);
+  s.note("hk", media, 3000, false, 500);
+  assert.equal(s.routes(media, false, 550)[0], "sh");
+  assert.equal(s.routes(media, true, 550).includes("sh"), false);
+  assert.equal(s.routes(media, false, 91000)[0], "hk");
+  s.note("hk", media, 3000, true);
+  assert.equal(s.routes(media)[0], "sh");
+  s.update("sh", { ...alive("sh"), active: 1 });
+  assert.equal(s.routes(media).includes("sh"), false);
+});
+test("V2 stops using offline nodes and prolonged relays, recovers on direct health", () => {
+  const s = new Scheduler();
+  s.update("hk", alive("hk", "relay"), 1000);
+  s.update("sh", alive("sh", "offline"), 1000);
+  assert.deepEqual(s.routes(media, false, 32000), ["sv"]);
+  s.update("hk", alive("hk"), 33000);
+  assert.deepEqual(s.routes(media, false, 34000), ["hk", "sv"]);
+  s.update("sh", alive("sh"), 34000);
+  assert.deepEqual(s.routes(media, false, 35000), ["hk", "sh", "sv"]);
+  assert.deepEqual(s.routes(media, false, 80000), ["sv"]);
+});
+test("V2 avoids warm downloads in Shanghai and honors the Hong Kong monthly meter", () => {
+  const s = new Scheduler(1, true);
+  s.update("hk", { ...alive("hk"), to_sv: 430000000 });
+  assert.deepEqual(s.routes(media, true), ["sv"]);
+  s.update("hk", { ...alive("hk"), to_sv: 480000000 });
+  assert.equal(s.routes(media).at(-1), "hk");
+  s.update("hk", alive("hk"));
+  assert.deepEqual(s.routes(media, true), ["hk", "sv"]);
+});
+
+const driver = (j: Journey, budget = { used: 0 }, p = new AbortController()) =>
+  j.run(media, p.signal, (send) => send("https://" + media + "/a", {}), budget);
+function make(send: Send, timeout = 1000) {
+  return new Journey(new Scheduler(), send, false, () => {}, 1500, timeout);
+}
+test("V2 refusal switches once, keeps the complete first body and pins future reads", async () => {
+  const calls: Route[] = [];
+  const j = make(async (route) => {
+    calls.push(route);
+    if (route === "hk")
+      throw new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } });
+    return new Response("payload", { headers: { etag: '"strong"' } });
+  });
+  const budget = { used: 0 };
+  const r = await driver(j, budget);
+  assert.equal(r.headers.get("etag"), '"strong"');
+  assert.equal(await r.text(), "payload");
+  assert.equal(await (await driver(j, budget)).text(), "payload");
+  assert.deepEqual(calls, ["hk", "sh", "sh"]);
+  assert.equal(budget.used, 1);
+});
+test("V2 never changes paths on auth denial, invalid TLS, rate limit or caller cancellation", async () => {
+  for (const status of [401, 403, 429, 503]) {
+    let calls = 0;
+    const j = make(async () => {
+      calls++;
+      return new Response(null, { status });
+    });
+    assert.equal((await driver(j)).status, status);
+    assert.equal(calls, 1);
+  }
+  for (const code of [
+    "ERR_TLS_CERT_ALTNAME_INVALID",
+    "ERR_MEDIA_ADDRESS",
+    "CERT_HAS_EXPIRED",
+    "UND_ERR_ABORTED",
+  ]) {
+    let calls = 0;
+    await assert.rejects(
+      driver(
+        make(async () => {
+          calls++;
+          throw Object.assign(new Error("Proxy response (403)"), { code });
+        }),
+      ),
+    );
+    assert.equal(calls, 1);
+  }
+  const p = new AbortController();
+  p.abort();
+  await assert.rejects(
+    driver(
+      make(async () => assert.fail()),
+      { used: 0 },
+      p,
+    ),
+  );
+});
+test("V2 bounds time to the first payload and attempts across origins", async () => {
+  const calls: Route[] = [];
+  const j = make(async (route, u, init) => {
+    calls.push(route);
+    if (route === "hk")
+      return new Response(
+        new ReadableStream({
+          start(c) {
+            init.signal!.addEventListener("abort", () =>
+              c.error(init.signal!.reason),
+            );
+          },
+        }),
+      );
+    return new Response("ok");
+  }, 25);
+  assert.equal(await (await driver(j)).text(), "ok");
+  assert.deepEqual(calls, ["hk", "sh"]);
+  const b = { used: 0 };
+  const down = make(async () => {
+    throw Object.assign(new Error(), { code: "ETIMEDOUT" });
+  });
+  await assert.rejects(driver(down, b), { code: "MEDIA_ENDPOINTS_FAILED" });
+  assert.equal(b.used, 2);
+});
+
+test("CONNECT busy can fall back but gateway policy denial cannot", async (t) => {
+  const { createServer } = await import("node:http");
+  const { ProxyAgent } = await import("undici");
+  const { tunnelRequest } = await import("../apps/api/media/nodes.ts");
+  const proxy = createServer();
+  let status = 503;
+  proxy.on("connect", (req, sock) => {
+    assert.equal(req.url, media + ":443");
+    sock.end("HTTP/1.1 " + status + " Rejected\r\nContent-Length: 0\r\n\r\n");
+  });
+  await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  const binding = proxy.address();
+  assert(binding && typeof binding !== "string");
+  const agent = new ProxyAgent("http://127.0.0.1:" + binding.port);
+  t.after(async () => {
+    await agent.destroy();
+    proxy.close();
+  });
+  const calls: Route[] = [];
+  const create = () =>
+    make(async (route, url, init) => {
+      calls.push(route);
+      if (route === "hk") return tunnelRequest(agent, url, init);
+      return new Response("fallback");
+    });
+  assert.equal(await (await driver(create())).text(), "fallback");
+  status = 403;
+  await assert.rejects(driver(create()));
+  assert.deepEqual(calls, ["hk", "sh", "hk"]);
+});

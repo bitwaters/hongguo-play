@@ -1,0 +1,16 @@
+[Unit]
+Description=Monitor the Tailscale path to the media server
+After=tailscaled.service
+[Service]
+User=nobody
+Group=nogroup
+ExecStart=/usr/bin/python3 -IB /opt/hongguo-origin/ops/origin/link.py %i
+StateDirectory=hongguo-link
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+Restart=always
+RestartSec=10
+[Install]
+WantedBy=multi-user.target

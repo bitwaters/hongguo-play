@@ -3,7 +3,8 @@ import type { LookupFunction } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { createRequire } from "node:module";
 import ipaddr from "ipaddr.js";
-import { EnvHttpProxyAgent } from "undici";
+import { fleet, Journey, tunnelRequest } from "./nodes.ts";
+import { Agent, EnvHttpProxyAgent } from "undici";
 import { Fault, hash } from "../common.ts";
 
 const { VOD_DOMAINS }: { VOD_DOMAINS: string[] } = createRequire(
@@ -64,16 +65,21 @@ const publicLookup: LookupFunction = (name, opts, cb) => {
     else cb(null, rows[0].address, rows[0].family);
   });
 };
-let agent: EnvHttpProxyAgent | undefined;
+let agent: EnvHttpProxyAgent | Agent | undefined;
 type Request = (url: string, options: RequestInit) => Promise<Response>;
 const request: Request = (url, options) => {
-  agent ??= new EnvHttpProxyAgent({
-    connect: { lookup: publicLookup, timeout: 10000 },
-    connections: 3,
-    // Keep a small pool alive between episodes if the origin allows it.
-    keepAliveTimeout: 150000,
-    keepAliveMaxTimeout: 150000,
-  });
+  agent ??= fleet
+    ? new Agent({
+        connect: { lookup: publicLookup, timeout: 2500 },
+        connections: 3,
+      })
+    : new EnvHttpProxyAgent({
+        connect: { lookup: publicLookup, timeout: 10000 },
+        connections: 3,
+        // Keep a small pool alive between episodes if the origin allows it.
+        keepAliveTimeout: 150000,
+        keepAliveMaxTimeout: 150000,
+      });
   const init = { ...options, dispatcher: agent };
   return fetch(url, init);
 };
@@ -128,6 +134,7 @@ export class EndpointHistory {
 const upstreamHistory = new EndpointHistory();
 type Policy = {
   request?: Request;
+  warm?: boolean;
   history?: EndpointHistory;
   backupUrl?: string;
   headersMs?: number;
@@ -215,9 +222,22 @@ export async function download(
   let firstConnection: "primary" | "backup" | undefined = "primary";
   const stop = new AbortController();
   const signal = AbortSignal.any([parent, stop.signal]);
-  const send = policy.request ?? request,
+  const defaultSend = policy.request ?? request,
     trace = policy.trace ?? (() => {});
   const budget = policy.budget ?? { used: 0 };
+  const nodes = fleet;
+  const journey =
+    nodes && !policy.request
+      ? new Journey(
+          nodes,
+          (route, url, init) => {
+            if (route === "sv") return request(url, init);
+            return tunnelRequest(nodes.agents[route], url, init);
+          },
+          !!policy.warm,
+          trace,
+        )
+      : undefined;
   trace({
     stage: "selection",
     primaryHost: hash(supplied.hostname).slice(0, 12),
@@ -247,6 +267,38 @@ export async function download(
     return true;
   }
   async function chain(offset: number | null): Promise<Response> {
+    if (!journey) return follow(offset, defaultSend);
+    try {
+      return await journey.run(
+        initial.hostname,
+        signal,
+        (send) => follow(offset, send),
+        budget,
+        !!alternate && alternate !== initial.href,
+      );
+    } catch (e) {
+      if (
+        e instanceof Fault &&
+        e.code === "MEDIA_ENDPOINTS_FAILED" &&
+        offset === null
+      ) {
+        history?.note(initial.hostname, false);
+        if (alternate && alternate !== initial.href && budget.used < 2) {
+          const next = mediaTarget(alternate);
+          alternate = undefined;
+          budget.used++;
+          initial = next;
+          firstConnection = "backup";
+          return chain(null);
+        }
+      }
+      throw problem(e, signal, "open");
+    }
+  }
+  async function follow(
+    offset: number | null,
+    send: Request,
+  ): Promise<Response> {
     let u = initial;
     if (offset === null) started = performance.now();
     const visited = new Set<string>();
@@ -302,6 +354,7 @@ export async function download(
               ? cause
               : undefined,
         });
+        if (journey) throw e;
         if (
           endpoint &&
           !signal.aborted &&

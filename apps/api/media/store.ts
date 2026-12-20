@@ -399,6 +399,7 @@ export class Store {
       response = this.openSource
         ? await this.openSource(m, options)
         : await download(m.url, options.signal!, {
+            warm: !!job.warm && !job.watchers,
             backupUrl: m.backupUrl,
             budget: retryBudget,
             representation: (enabled) => {

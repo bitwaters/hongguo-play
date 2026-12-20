@@ -1,0 +1,8 @@
+# Optional, mutually exclusive with compose.media-egress.yaml
+services:
+  app:
+    environment:
+      MEDIA_HK_IP: ${MEDIA_HK_IP:?Hong Kong Tailscale IPv4}
+      MEDIA_SH_IP: ${MEDIA_SH_IP:?Shanghai Tailscale IPv4}
+      MEDIA_HK_GB: ${MEDIA_HK_GB:-650}
+      MEDIA_HK_BIDIRECTIONAL: ${MEDIA_HK_BIDIRECTIONAL:-1}
