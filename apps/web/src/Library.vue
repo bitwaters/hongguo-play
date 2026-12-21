@@ -143,15 +143,9 @@ watch(
 );
 const nav = [
   ["/", "首页"],
-  ...channels.map(([g, t]) => ["/browse?genre=" + g, t]),
   ["/browse", "分类"],
   ["/rank", "排行榜"],
 ];
-function isTab(url: string) {
-  return browse
-    ? url === (genre ? "/browse?genre=" + genre : "/browse")
-    : path === url;
-}
 const boardTitle = computed(() =>
   board === "new" ? "新剧榜" : board === "collect" ? "收藏榜" : "热播榜",
 );
@@ -183,9 +177,7 @@ const tab = computed(() =>
             ? "“" + query.value + "” 的搜索结果"
             : picks
               ? "今日推荐"
-              : genre
-                ? genres[genre]
-                : "分类",
+              : "分类",
 );
 const text = (s: Show) =>
   s.count
@@ -484,7 +476,7 @@ onBeforeUnmount(leave);
             v-for="[url, t] of nav"
             :key="url"
             :to="url"
-            :class="{ selected: isTab(url) }"
+            exact-active-class="selected"
             >{{ t }}</RouterLink
           >
         </nav>

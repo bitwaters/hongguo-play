@@ -1248,8 +1248,7 @@ nav .selected:after {
 }
 @media (max-width: 635px) {
   .logo em,
-  .bar time,
-  .nav nav a:nth-child(3) {
+  .bar time {
     display: none;
   }
   .bar {
@@ -1616,9 +1615,6 @@ nav .selected:after {
     overflow: auto;
     scrollbar-width: none;
   }
-  .nav nav a:nth-child(3) {
-    display: inline-flex;
-  }
   .nav nav a {
     flex-shrink: 0;
   }
@@ -1771,6 +1767,9 @@ nav .selected:after {
   }
 }
 @media (max-width: 365px) {
+  .choice-row button {
+    padding-inline: 0.55rem;
+  }
   .logo em {
     display: none;
   }

@@ -1,7 +1,7 @@
 name: hongguo-desktop
 services:
   app:
-    image: hongguo-desktop:${VERSION:-2.7.0}
+    image: hongguo-desktop:${VERSION:-2.7.1}
     build: .
     init: true
     restart: unless-stopped
