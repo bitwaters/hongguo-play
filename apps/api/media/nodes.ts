@@ -243,8 +243,19 @@ export class Scheduler {
           // Do not penalize the only healthy domestic route twice when
           // the preferred origin is down or has just timed out.
           const hk = this.history.get("hk:" + host);
+          // Changing CDN hosts resets per-host history. If both other exits
+          // already failed on this download, don't hide an unused direct path
+          // behind the speculative prewarm penalty on its last attempt.
+          const unusedDirect =
+            tried?.has("hk") &&
+            tried.has("sv") &&
+            !tried.has("sh") &&
+            state === "direct" &&
+            !concurrent &&
+            utilization < 0.5;
           if (
             warm &&
+            !unusedDirect &&
             this.state("hk") !== "offline" &&
             !(hk && hk.until > now && hk.failures)
           )

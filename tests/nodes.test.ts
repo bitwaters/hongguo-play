@@ -448,3 +448,56 @@ test("experimental comparison requires two recent samples at both idle direct ex
     assert.equal(s.routes(media, false, later)[0], "hk");
   }
 });
+
+test("a prewarm reaching its backup host after HK and SV errors can use idle direct SH", async () => {
+  const s = new Scheduler();
+  s.update("hk", alive("hk"));
+  s.update("sh", alive("sh"));
+  const backup = "v26-backup.example";
+  const tried = new Set<Route>(["hk", "sv"]);
+  assert.equal(s.routes(backup, true)[0], "hk");
+  assert.equal(s.routes(backup, true, Date.now(), new Set(["hk"]))[0], "sv");
+  assert.equal(s.routes(backup, true, Date.now(), tried)[0], "sh");
+  const release = s.reserve("sh");
+  assert.equal(s.routes(backup, true, Date.now(), tried)[0], "hk");
+  release();
+  for (const path of ["relay", "offline"]) {
+    const t = new Scheduler();
+    t.update("sh", alive("sh", path));
+    assert.equal(t.routes(backup, true, Date.now(), tried)[0], "hk");
+  }
+  s.update("sh", { ...alive("sh"), mbps: 4 });
+  assert.equal(s.routes(backup, true, Date.now(), tried)[0], "hk");
+  s.update("sh", alive("sh"));
+  const attempts: Route[] = [];
+  const j = new Journey(
+    s,
+    async (route) => {
+      attempts.push(route);
+      if (route === "sh") return new Response("ok");
+      throw Object.assign(new Error(), {
+        code: route === "hk" ? "UND_ERR_CONNECT_TIMEOUT" : "ECONNRESET",
+      });
+    },
+    true,
+    () => {},
+  );
+  const budget = { used: 0 };
+  const send = (host: string) =>
+    j.run(
+      host,
+      new AbortController().signal,
+      (request) => request("https://" + host + "/media", {}),
+      budget,
+      host === media,
+      true,
+    );
+  await assert.rejects(send(media), { code: "MEDIA_ENDPOINTS_FAILED" });
+  assert.equal(++budget.used, 2);
+  assert.equal(await (await send(backup)).text(), "ok");
+  j.finish();
+  assert.deepEqual(attempts, ["hk", "sv", "sh"]);
+  assert.deepEqual(s.downloads, { sv: 0, hk: 0, sh: 0 });
+  s.note("sh", backup, 100, false);
+  assert.equal(s.routes(backup, true, Date.now(), tried)[0], "hk");
+});
