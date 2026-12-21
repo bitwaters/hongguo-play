@@ -101,3 +101,17 @@ class Tests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class NamedOrigins(unittest.TestCase):
+    def test_local_port_and_alerts(self):
+        self.assertEqual(targets("local-13100"), {"local": "http://127.0.0.1:13100/health"})
+        for bad in ("local-0", "local-65536", "local-test"):
+            with self.assertRaises(ValueError):
+                targets(bad)
+        alerts = Alerts()
+        p = {"local": dict(exit=0, http=200, firstMs=1,
+                           origins={"east": dict(path="offline", usage=.86)})}
+        alerts.evaluate(p, 10)
+        alerts.evaluate(p, 20)
+        self.assertIn("east.down", alerts.active)
+        self.assertIn("east.traffic.85", alerts.active)

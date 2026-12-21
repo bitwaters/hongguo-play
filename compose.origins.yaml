@@ -1,0 +1,6 @@
+# One or more gateways. Do not mix with compose.nodes.yaml or compose.media-egress.yaml.
+services:
+  app:
+    environment:
+      MEDIA_ORIGINS: ${MEDIA_ORIGINS:?Set a JSON array of named gateways}
+      MEDIA_ORIGIN_PORT: ${MEDIA_ORIGIN_PORT:-18443}

@@ -10,6 +10,7 @@ import { Readable } from "node:stream";
 import { isIPv4 } from "node:net";
 import path from "node:path";
 import fs from "node:fs";
+import { proxySite } from "./proxy.ts";
 import { cloudflareVisitor } from "./cloudflare.ts";
 import { production, type Source, type Input } from "./catalog/index.ts";
 import { Store, range, type Open } from "./media/store.ts";
@@ -40,6 +41,9 @@ type Options = {
   open?: Open;
   secret?: string;
   publicIp?: string;
+  publicPort?: number;
+  siteUrl?: string;
+  trustedProxies?: string;
   cloudflareHost?: string;
   limit?: number;
   log?: boolean;
@@ -47,6 +51,18 @@ type Options = {
 export function server(o: Options = {}) {
   if (o.publicIp && (o.secret || !isIPv4(o.publicIp)))
     throw Error("公网模式需要独立的 IPv4 地址，不能与受邀网关共用");
+  const site = o.siteUrl ? proxySite(o.siteUrl, o.trustedProxies) : undefined;
+  if (site && (o.secret || o.publicIp || o.cloudflareHost))
+    throw Error("SITE_URL 独立使用，不能同时启用其他入口");
+  if (o.trustedProxies && !site) throw Error("TRUSTED_PROXIES 需配合 SITE_URL");
+  const publicPort = o.publicPort ?? 3100;
+  if (
+    !Number.isInteger(publicPort) ||
+    publicPort < 1 ||
+    publicPort > 65535 ||
+    publicPort === 443
+  )
+    throw Error("PUBLIC_PORT 应为有效的 HTTP 端口，443 留给 HTTPS");
   const domain = o.cloudflareHost?.trim().toLowerCase();
   if (
     domain &&
@@ -94,7 +110,7 @@ export function server(o: Options = {}) {
   }
   const experience = new Experience();
   const intents = new WeakMap<object, string>();
-  const diagnostics = new Diagnostics();
+  const diagnostics = new Diagnostics(fleet?.remotes);
   const log = (v: Record<string, unknown>) => {
     diagnostics.observe(v);
     if (
@@ -256,6 +272,14 @@ export function server(o: Options = {}) {
     const host = r.headers.host?.toLowerCase();
     const viaCloudflare = !!domain && r.hostname.toLowerCase() === domain;
     if (address === "/health") {
+      if (
+        site &&
+        (r.hostname !== "127.0.0.1" ||
+          r.headers["x-forwarded-proto"] ||
+          r.headers["x-real-ip"] ||
+          r.headers["x-forwarded-for"])
+      )
+        throw unavailable();
       if (viaCloudflare || (o.publicIp && r.hostname === o.publicIp))
         throw unavailable();
       // The host probe arrives through Docker's loopback port mapping.
@@ -269,8 +293,13 @@ export function server(o: Options = {}) {
         return;
       if (["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(r.ip)) return;
     }
-    const publicTLS = viaCloudflare || (!!o.publicIp && host === o.publicIp);
-    if (viaCloudflare) {
+    const publicTLS =
+      !!site || viaCloudflare || (!!o.publicIp && host === o.publicIp);
+    if (site) {
+      visitor = site.visitor(r.ip, host, r.headers);
+      identity = "proxy";
+      reply.header("X-Robots-Tag", "noindex, nofollow");
+    } else if (viaCloudflare) {
       const edge = cloudflareVisitor(r.headers);
       if (
         host !== domain &&
@@ -285,7 +314,7 @@ export function server(o: Options = {}) {
       reply.header("X-Robots-Tag", "noindex, nofollow");
     } else if (
       o.publicIp &&
-      (host === o.publicIp || host === o.publicIp + ":3100")
+      (host === o.publicIp || host === o.publicIp + ":" + publicPort)
     ) {
       visitor = String(r.headers["x-real-ip"]);
       if (!isIPv4(visitor)) throw denied();
@@ -306,9 +335,13 @@ export function server(o: Options = {}) {
       }
     }
     if (!["GET", "HEAD"].includes(r.method)) {
-      const expected = viaCloudflare
-        ? "https://" + domain
-        : (o.secret || publicTLS ? "https://" : "http://") + r.headers.host;
+      const expected = site
+        ? site.origin
+        : identity === "http" && publicPort === 80
+          ? "http://" + o.publicIp
+          : viaCloudflare
+            ? "https://" + domain
+            : (o.secret || publicTLS ? "https://" : "http://") + r.headers.host;
       if (
         r.headers.origin !== expected ||
         r.headers["sec-fetch-site"] === "cross-site"
@@ -380,7 +413,8 @@ export function server(o: Options = {}) {
               retried: store.counters.warmRetries,
             },
             pressure: store.pressure,
-            hkBudget: fleet?.quota,
+            origins: fleet?.status(),
+            hkBudget: process.env.MEDIA_ORIGINS ? undefined : fleet?.quota,
             bidirectional: fleet?.double,
           }
         : {};
@@ -396,7 +430,7 @@ export function server(o: Options = {}) {
     const { type, data } = await source.image(get(r));
     // Only public, URL-keyed cover images may be reused in this browser.
     // Never cache cookies, errors, private galleries or playback responses.
-    if (o.publicIp && !reply.hasHeader("set-cookie"))
+    if ((o.publicIp || site) && !reply.hasHeader("set-cookie"))
       reply.header("Cache-Control", "private, max-age=300");
     return reply.type(type).send(data);
   });

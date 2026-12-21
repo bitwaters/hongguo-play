@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Use rollout.py from the deployment machine. EOF or no confirmation rolls back.
 set -euo pipefail
-cd /opt/hongguo-origin
-case "${1:-}" in hk|sh) ;; *) exit 2;; esac
+cd -- "$(dirname -- "$0")/../.."
+[[ ${1:-} =~ ^[a-z][a-z0-9-]{0,30}$ ]] || exit 2
+case "$1" in sv|local|site|source|cold|cached|new|disk|resident|inflight|click|constructor) exit 2;; esac
 peer=${2:?Supply SV-CN2 Tailscale IPv4}
 revision=${3:?Use ops/origin/rollout.py}
 exec 9>/run/lock/hongguo-origin.lock
@@ -21,9 +22,7 @@ fi
 test "$(docker image inspect "$base" --format '{{.Id}}')" = "$expected"
 image=hongguo-origin:$(git rev-parse --short HEAD)
 docker build --pull=false --network=none -t "$image" ops/origin
-if ! test /etc/systemd/system/hongguo-link@.service -ef "$PWD/ops/origin/hongguo-link@.service"; then
-  systemctl link "$PWD/ops/origin/hongguo-link@.service"
-fi
+sh ops/origin/install-unit.sh hongguo-link
 systemctl daemon-reload
 systemctl enable "hongguo-link@$peer.service"
 systemctl restart "hongguo-link@$peer.service"

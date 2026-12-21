@@ -1,7 +1,7 @@
 name: hongguo-desktop
 services:
   app:
-    image: hongguo-desktop:${VERSION:-2.5.0}
+    image: hongguo-desktop:${VERSION:-2.6.0}
     build: .
     init: true
     restart: unless-stopped
@@ -13,6 +13,8 @@ services:
     ports:
       - "127.0.0.1:${PORT:-3100}:3100"
     environment:
+      SITE_URL: ${SITE_URL:-}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
       PLAYBACK_SOURCE: ${PLAYBACK_SOURCE:-kid}
       PLAYBACK_RECOVERY: ${PLAYBACK_RECOVERY:-refresh}
       LOG_LEVEL: ${LOG_LEVEL:-info}

@@ -1,0 +1,5 @@
+# Prebuilt application. The standard compose.yaml still supports local builds.
+services:
+  app:
+    build: !reset null
+    image: ghcr.io/bitwaters/hongguo-play:${HG_TAG:-v2.6.0}

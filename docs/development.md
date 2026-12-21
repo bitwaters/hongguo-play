@@ -1,0 +1,40 @@
+# 开发与隔离测试
+
+## 源码与许可
+
+本仓库提供部署所需源码。开发机可以使用 Node.js 24.22.3 运行 `npm ci`、`npm run check`、`npm test`、`npm run build`。此分支附带回归测试，不含原内部测试集、样本媒体、运行数据或离线镜像。
+
+请仅在获授权的环境中使用，遵守内容、服务和访问权限限制。仓库不授予第三方内容的分发权。各模块沿用各自许可，分发组合程序或镜像前需核对适用条款并提供所需的相应源码。
+
+- [原参考项目](https://github.com/sunnysky123/hongguo-web) 的相关代码采用 [MIT](../packages/source/LICENSE)。
+- [kid 模块来源与改动说明](../packages/source/kid/NOTICE.md)、[GPL-3.0-only](../packages/source/kid/LICENSE) 和 [组件原声明](../packages/source/kid/sign/NOTICE.md)。
+- 浏览器播放器包含 [hevc.js MIT 声明](../packages/player/vendor/hevcjs.LICENSE) 和 [MP4Box.js BSD 3 条款](../packages/player/vendor/MP4Box.LICENSE)。
+
+## 隔离并发测试
+
+[ops/capacity.mjs](../ops/capacity.mjs) 在一次性进程内启动回环 HTTP 服务，仅使用标准输入的本地 MP4，不读取实际站点的内容、用户或缓存。按 1、5、10、30、50、100 路分别测试同集、异集和带搜索、预热的混合访问，每组分首次读取和缓存读取。模拟源延迟为 50 毫秒。指标包括首个 256 KiB 分段完成时间、排队时间、峰值内存和下载量。该测试不含浏览器解码、真实片源和互联网耗时，不能用来直接调高生产并发。
+
+在项目根目录，选择与受测源码一致的应用镜像和一份 256 KiB 至 1 MiB 的合成 MP4，设置环境变量 `IMAGE` 和 `SAMPLE` 后执行。放宽的请求频率仅用于无外网隔离容器，防止同一个回环 IP 的请求提前达到限额。
+
+~~~bash
+docker run --rm -i --read-only --network none --cap-drop ALL \
+  --security-opt no-new-privileges --memory 512m --cpus 0.65 --pids-limit 80 \
+  --tmpfs /tmp:rw,nosuid,nodev,size=192m,mode=1777 \
+  -e API_RPM=10000 -e STATE_RPM=10000 -e MEDIA_RPM=10000 -e PLAY_LIMIT=0 -e DOWNLOAD_LIMIT=0 \
+  --mount "type=bind,src=$PWD/ops/capacity.mjs,dst=/app/ops/capacity.mjs,readonly" \
+  "$IMAGE" node ops/capacity.mjs < "$SAMPLE"
+~~~
+
+默认检查第 6 路正常接入和所有访客继续读取。需要复测旧上限时，在隔离容器中另设 `CAPACITY_LEGACY=1` 及正整数下载上限。
+
+### 隔离 HTTPS 配额测试
+
+[HTTPS 测试](../ops/https-check/check.sh) 需要本机 Docker、Bash、OpenSSL 和上文的应用镜像及合成 MP4。设置好 `IMAGE`、`SAMPLE` 后在仓库根目录运行。
+
+~~~bash
+IMAGE="$IMAGE" bash ops/https-check/check.sh < "$SAMPLE"
+~~~
+
+脚本会在缺少指定版本时拉取固定摘要的 Nginx 镜像。两个临时容器仅共享断网的回环网络，不发布端口，不挂载生产数据。测试客户端和模拟边缘分别校验 HTTPS 证书及主机名。Nginx 引用项目的分段配置，测试专用站点只使用模拟地址和临时证书，不能作为真实站点配置。
+
+此脚本显式启用旧上限，用于验证回退。检查内容包括五路在播、三个下载名额、排队退出、预热让位、超限等待、释放重入、磁盘预留、缓存上限和 Range 响应。各类请求在独立的分钟窗口里按默认配额计数，超过上限须返回 429，待下一窗口再确认恢复。运行约两分钟。通过只能证明本机隔离链路的行为，公网回源证书和 Cloudflare 模式需要单独核实。

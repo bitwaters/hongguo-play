@@ -27,7 +27,7 @@ export function startupTimes(value: Record<string, unknown>) {
   return accepted;
 }
 const dispositions = ["new", "inflight", "disk", "resident"] as const;
-type Kind = "cold" | "cached" | "hk" | "sh" | "sv" | "source";
+type Kind = string;
 type Sample = {
   disposition?: string;
   clickMs?: number;
@@ -38,6 +38,10 @@ type Sample = {
 };
 
 export class Diagnostics {
+  private readonly names: Set<string>;
+  constructor(remotes: string[] = []) {
+    this.names = new Set(["hk", "sh", "sv", ...remotes]);
+  }
   private events: Sample[] = [];
   private earliest = 0;
   private prune(now: number) {
@@ -71,7 +75,8 @@ export class Diagnostics {
     } else if (
       v.event === "media_request" &&
       (v.stage === "route" || v.stage === "route-stall") &&
-      (v.route === "sv" || v.route === "hk" || v.route === "sh")
+      typeof v.route === "string" &&
+      this.names.has(v.route)
     ) {
       kind = v.route;
       failed = v.stage === "route-stall" || !!v.code;
@@ -119,6 +124,7 @@ export class Diagnostics {
       cold: stats("cold"),
       cached: stats("cached"),
       source: stats("source"),
+      ...Object.fromEntries(Array.from(this.names, (n) => [n, stats(n)])),
       hk: stats("hk"),
       sh: stats("sh"),
       sv: stats("sv"),

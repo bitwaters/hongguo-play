@@ -1,0 +1,3 @@
+services:
+  gateway:
+    image: ghcr.io/bitwaters/hongguo-play:${HG_TAG:-v2.6.0}

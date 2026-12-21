@@ -305,3 +305,108 @@ test("versioned modules cache only for an existing viewer, local diagnostics sta
     undefined,
   );
 });
+
+test("a pinned HTTPS proxy accepts same-origin viewers only from known peers", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "hg-edge-"));
+  const origin = "https://watch.example.org:8443";
+  const { app } = server({
+    root,
+    webRoot: root,
+    siteUrl: origin,
+    trustedProxies: "192.0.2.2,2001:db8:1::/64",
+  });
+  t.after(async () => {
+    await app.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const edge = {
+    "x-forwarded-proto": "https",
+    host: "watch.example.org:8443",
+    "x-real-ip": "203.0.113.8",
+  };
+  const get = (
+    patch: Record<string, string | undefined> = {},
+    remoteAddress = "192.0.2.2",
+    path = url,
+  ) => app.inject({ url: path, remoteAddress, headers: { ...edge, ...patch } });
+  const page = await get();
+  assert.equal(page.statusCode, 200);
+  const [c] = page.cookies;
+  assert.ok(c.secure && c.httpOnly && c.name === "__Host-hg_view");
+  for (const patch of [
+    { host: "untrusted.example.org:8443" },
+    { host: "watch.example.org" },
+    { "x-forwarded-proto": "http" },
+    { "x-forwarded-proto": "https,http" },
+    { "x-real-ip": "bad" },
+  ])
+    assert.equal((await get(patch)).statusCode, 403);
+  assert.equal((await get({}, "192.0.2.3")).statusCode, 403);
+  assert.equal((await get({}, "2001:db8:1::5")).statusCode, 200);
+  assert.equal((await get({}, "192.0.2.2", "/health")).statusCode, 404);
+  assert.equal(
+    (
+      await app.inject({ url: "/health", headers: { host: "127.0.0.1:3100" } })
+    ).json().ready,
+    false,
+  );
+  for (const [source, code] of [
+    [origin, 204],
+    ["https://other.example.org", 403],
+    ["http://watch.example.org:8443", 403],
+  ] as const) {
+    const resp: { statusCode: number } = await app.inject({
+      method: "DELETE",
+      url: "/api/v1/prewarm/unused",
+      remoteAddress: "::ffff:192.0.2.2",
+      headers: { ...edge, origin: source },
+      cookies: { [c.name]: c.value },
+    });
+    assert.equal(resp.statusCode, code);
+  }
+});
+test("proxy setup fails closed on an ambiguous origin, an open trust list, or conflicting modes", () => {
+  for (const siteUrl of [
+    "https://abc.example/user",
+    "http://abc.example",
+    "https://login@abc.example",
+    "https://a/?x",
+    "https://foo#bar",
+  ])
+    assert.throws(() => server({ siteUrl }), /SITE_URL/);
+  const siteUrl = "https://watch.example.org";
+  for (const trustedProxies of ["0.0.0.0/0", "::/0", "none"])
+    assert.throws(() => server({ siteUrl, trustedProxies }), /TRUSTED_PROXIES/);
+  for (const extra of [
+    { publicIp: host },
+    { secret: "abc" },
+    { cloudflareHost: "cf.example.org" },
+  ])
+    assert.throws(() => server({ siteUrl, ...extra }), /SITE_URL/);
+});
+test("public HTTP with a custom listener uses the browser origin", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "hg-port-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const port of [80, 8248]) {
+    const { app } = server({
+      root,
+      webRoot: root,
+      publicIp: host,
+      publicPort: port,
+    });
+    try {
+      const edge = { ...headers, host: host + ":" + port };
+      const [cookie] = (await app.inject({ url, headers: edge })).cookies;
+      const origin = new URL("http://" + edge.host).origin;
+      const resp: { statusCode: number } = await app.inject({
+        method: "DELETE",
+        url: "/api/v1/prewarm/unused",
+        headers: { ...edge, origin },
+        cookies: { [cookie.name]: cookie.value },
+      });
+      assert.equal(resp.statusCode, 204);
+    } finally {
+      await app.close();
+    }
+  }
+});

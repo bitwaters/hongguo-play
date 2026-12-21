@@ -17,6 +17,9 @@ if (
 const { app } = server({
   secret,
   publicIp: process.env.PUBLIC_IP,
+  publicPort: number("PUBLIC_PORT", 3100),
+  siteUrl: process.env.SITE_URL,
+  trustedProxies: process.env.TRUSTED_PROXIES,
   cloudflareHost: process.env.CLOUDFLARE_HOST,
   log: true,
 });

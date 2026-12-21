@@ -36,7 +36,7 @@
 }
 
 http://{$PUBLIC_IP}:3100 {
-	import viewer {$PUBLIC_IP}:3100
+	import viewer {$PUBLIC_IP}:{$PUBLIC_PORT:3100}
 }
 
 import /etc/caddy/*.tls

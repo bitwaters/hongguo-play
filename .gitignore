@@ -69,3 +69,8 @@ stream-cache/
 *.tar.gz
 *.tgz
 *.zip
+
+# Local CLI deployment records
+.hongguo-current
+.hongguo-previous
+.hongguo-next.*

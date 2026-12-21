@@ -1,5 +1,6 @@
 **
 !package.json
+!NOTICE.md
 !package-lock.json
 !tsconfig.json
 !packages/**
@@ -7,6 +8,7 @@
 !ops/player.mjs
 !ops/gateway.mjs
 !ops/access.mjs
+!ops/doctor.mjs
 **/dist
 **/*.log
 **/.env

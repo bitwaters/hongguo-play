@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# The state files contain only validated mode names and image tags. Never source .env.
+set -euo pipefail
+umask 077
+cd -- "$(dirname -- "$0")"
+usage() {
+  cat <<'TXT'
+./hongguo up [local|public|tls|gateway] [direct|origins|legacy|egress] [build|image]
+./hongguo doctor [--play]  # --play 会实际取源、读取首段并可能产生整集缓存
+./hongguo status | stop | rollback
+首次默认 local direct build。后续沿用模式，更新代码后再执行 up。
+TXT
+}
+fail(){ echo "错误 $*" >&2; exit 1; }
+action=${1:-help}
+if [[ "$action" == help || "$action" == --help ]]; then usage; exit 0; fi
+shift
+command -v docker >/dev/null || fail "请先安装 Docker"
+docker info >/dev/null 2>&1 || fail "Docker 未运行或当前用户无访问权限"
+v=$(docker compose version --short) || fail "请安装 Docker Compose 插件"
+[[ $v =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+) ]] || fail "无法识别 Compose 版本"
+(( BASH_REMATCH[1]>2 || BASH_REMATCH[1]==2 && (BASH_REMATCH[2]>24 || BASH_REMATCH[2]==24 && BASH_REMATCH[3]>=4) )) || fail "需要 Compose 2.24.4 或更新版本"
+state=.hongguo-current
+if [[ $action == rollback ]]; then state=.hongguo-previous; [[ -f $state ]] || fail "没有上一版部署记录"; fi
+entry=local; routes=direct; mode=build; tag=
+if [[ -f $state ]]; then read -r entry routes mode tag <"$state" || fail "部署记录损坏"; fi
+if [[ $action == up ]]; then
+  (( $#<=3 )) || fail "参数过多，请运行 ./hongguo help"
+  entry=${1:-$entry}; routes=${2:-$routes}; mode=${3:-$mode}
+  release=$(awk -F'"' '/"version":/{print $4; exit}' package.json)
+  if [[ $mode == image ]]; then
+    tag=${HG_TAG:-v$release}
+  else
+    tag="$release-$(git rev-parse --short=7 HEAD)"
+    git diff --quiet && git diff --cached --quiet || fail "请先保存工作区改动，以免覆盖同版本回退镜像"
+  fi
+  if [[ -f .hongguo-current ]]; then
+    read -r oldentry _ <.hongguo-current
+    [[ $oldentry == "$entry" ]] || fail "切换入口请先运行 ./hongguo stop，再移走 .hongguo-current，避免遗留公网服务"
+  fi
+fi
+opts=(-f compose.yaml)
+case $entry in
+ local) ;;
+ public) opts+=(-f compose.public.yaml);;
+ tls) opts+=(-f compose.public.yaml -f compose.public-tls.yaml);;
+ gateway) opts+=(-f compose.gateway.yaml);;
+ *) fail "无效入口模式";;
+esac
+case $routes in
+ direct) ;;
+ origins) opts+=(-f compose.origins.yaml);;
+ legacy) opts+=(-f compose.nodes.yaml);;
+ egress) opts+=(-f compose.media-egress.yaml);;
+ *) fail "无效回源模式";;
+esac
+[[ -z $tag || $tag =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]] || fail "无效版本"
+case $mode in
+ build) if [[ -n $tag ]]; then export VERSION=$tag; fi;;
+ image) export HG_TAG=$tag; opts+=(-f compose.image.yaml)
+        if [[ $entry == gateway ]]; then opts+=(-f compose.image-gateway.yaml); fi;;
+ *) fail "无效镜像模式";;
+esac
+dc(){ docker compose "${opts[@]}" "$@"; }
+dc config --quiet
+case $action in
+ up|rollback)
+   if [[ $entry == public || $entry == tls ]]; then
+     for file in ops/Caddyfile ops/public.tls; do
+       if [[ -z $(find "$file" -perm -004 -print) ]]; then
+         fail "Caddy 可能无法读取 $file，请检查文件权限。仓库原始公开模板可用 chmod 644 $file"
+       fi
+     done
+   fi
+   if [[ $action == up && $mode == build ]]; then dc build app
+   elif [[ $action == up ]]; then dc pull
+   else
+     while read -r image; do docker image inspect "$image" >/dev/null || fail "本机缺少旧镜像 $image"; done < <(dc config --images)
+   fi
+   dc up -d --no-build --wait --wait-timeout 120
+   next=$(mktemp .hongguo-next.XXXXXXXX)
+   printf '%s %s %s %s\n' "$entry" "$routes" "$mode" "$tag" >"$next"
+   if [[ -f .hongguo-current ]] && ! cmp -s "$next" .hongguo-current; then cp .hongguo-current .hongguo-previous; fi
+   mv "$next" .hongguo-current
+   dc ps
+   ;;
+ status) dc ps -a;;
+ stop) dc stop;;
+ doctor)
+   echo "Docker 正常，Compose $v，入口 $entry，回源 $routes，镜像 $mode"
+   dc ps -a
+   [[ -n $(dc ps -q --status running app) ]] || fail "应用未启动，请查看 app 日志"
+   dc exec -T app node ops/doctor.mjs "$@"
+   ;;
+ *) usage; exit 2;;
+esac

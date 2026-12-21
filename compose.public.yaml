@@ -1,7 +1,8 @@
 services:
   app:
     environment:
-      PUBLIC_IP: ${PUBLIC_IP:?Set the host public IPv4 address}
+      PUBLIC_IP: ${PUBLIC_IP:?Set the external IPv4 address}
+      PUBLIC_PORT: ${PUBLIC_PORT:-3100}
       CLOUDFLARE_HOST: ${CLOUDFLARE_HOST:-}
       FAILED_SESSION_MS: ${FAILED_SESSION_MS:-90000}
       PLAY_LIMIT: ${PUBLIC_PLAY_LIMIT:-0}
@@ -24,9 +25,13 @@ services:
     mem_limit: 256m
     logging: *rotation
     environment:
-      PUBLIC_IP: ${PUBLIC_IP:?Set the host public IPv4 address}
+      # Keep the internal reverse proxy out of inherited Docker HTTP proxies.
+      NO_PROXY: app,localhost,127.0.0.1
+      no_proxy: app,localhost,127.0.0.1
+      PUBLIC_IP: ${PUBLIC_IP:?Set the external IPv4 address}
+      PUBLIC_PORT: ${PUBLIC_PORT:-3100}
     ports:
-      - "${PUBLIC_IP}:3100:3100"
+      - "${PUBLIC_BIND:-${PUBLIC_IP}}:${PUBLIC_PORT:-3100}:3100"
     volumes:
       - ./ops/Caddyfile:/etc/caddy/Caddyfile:ro
       - certificates:/data

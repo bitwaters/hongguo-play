@@ -90,12 +90,15 @@ def exchange(child, role, main, ip):
 
 def rollout(role, gateway, main):
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    if not re.fullmatch(r"[0-9a-f]{40}", revision) or role not in ("hk", "sh"):
+    if not re.fullmatch(r"[0-9a-f]{40}", revision) or not re.fullmatch("[a-z][a-z0-9-]{0,30}", role) or role in "sv local site source cold cached new disk resident inflight click constructor".split():
         raise ValueError("invalid version or role")
     ip, peer = address(gateway), address(main)
     if ip == peer:
         raise ValueError("gateway and main site must differ")
-    cmd = f"cd /opt/hongguo-origin && bash ops/origin/deploy.sh {role} {peer} {revision}"
+    root = os.environ.get("HG_ORIGIN_DIR", "/opt/hongguo-origin")
+    if not re.fullmatch(r"(?:/[A-Za-z0-9_.-]+)+", root) or ".." in root.split("/"):
+        raise ValueError("invalid gateway checkout path")
+    cmd = f"cd {root} && bash ops/origin/deploy.sh {role} {peer} {revision}"
     with subprocess.Popen(command(gateway, cmd), text=True, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE) as child:
         # Closing stdin without ACCEPT triggers rollback on the remote host.
@@ -110,7 +113,7 @@ def rollout(role, gateway, main):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("role", choices=("hk", "sh"))
+    parser.add_argument("role")
     parser.add_argument("gateway")
     parser.add_argument("main")
     args = parser.parse_args()

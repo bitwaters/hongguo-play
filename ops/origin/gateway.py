@@ -12,7 +12,7 @@ import time
 TAILNET = ipaddress.ip_network("100.64.0.0/10")
 LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 VOD = re.compile(rf"(?:{LABEL}\.)*(?:qznovelvod|fqnovelvod|douyinvod)\.com|{LABEL}\.(?:bdcgslb|vegslb)\.com")
-ROLES = {"hk", "sh"}
+RESERVED = "sv local site source cold cached new disk resident inflight click constructor".split()
 
 
 def target(line):
@@ -105,7 +105,7 @@ class Gateway:
 
     def __init__(self, role, peer, traffic, dial=connect):
         self.role, self.peer, self.traffic, self.dial = role, peer, traffic, dial
-        if role not in ROLES:
+        if not isinstance(role, str) or not re.fullmatch("[a-z][a-z0-9-]{0,30}", role) or role in RESERVED:
             raise ValueError("invalid role")
         self.active = self.opened = self.failed = self.interrupted = 0
         self.last = (time.monotonic(), self.traffic.current()["to_sv"])

@@ -501,3 +501,74 @@ test("a prewarm reaching its backup host after HK and SV errors can use idle dir
   s.note("sh", backup, 100, false);
   assert.equal(s.routes(backup, true, Date.now(), tried)[0], "hk");
 });
+
+import { parseOrigins } from "../apps/api/media/origins.ts";
+import { Diagnostics } from "../apps/api/media/diagnostics.ts";
+test("custom origins require unique names and Tailscale addresses", () => {
+  const a = { name: "east", address: "100.64.0.2" };
+  for (const invalid of [
+    [],
+    [a, a],
+    [a, { ...a, address: "100.64.0.3" }],
+    [a, { ...a, name: "west" }],
+    [{ ...a, name: "sv" }],
+    [{ ...a, name: "constructor" }],
+    [{ ...a, name: "a/b" }],
+    [{ ...a, address: "127.0.0.1" }],
+    [{ ...a, address: "100.128.0.2" }],
+    [{ ...a, bandwidth_mbps: -1 }],
+    [{ ...a, monthly_traffic_gb: "6" }],
+    [{ ...a, typo: true }],
+  ]) {
+    assert.throws(() => parseOrigins(JSON.stringify(invalid)), /MEDIA_ORIGINS/);
+  }
+});
+test("a dual deployment and named gateways share fault, budget and metric handling", () => {
+  const origins = parseOrigins(
+    JSON.stringify(
+      ["east", "west", "north"].map((name, i) => ({
+        name,
+        address: "100.64.0." + (i + 1),
+        bandwidth_mbps: i === 0 ? 6 : 100,
+        monthly_traffic_gb: 1,
+        bidirectional: false,
+      })),
+    ),
+  );
+  const dual = new Scheduler(650, true, 6, false, origins.slice(0, 1));
+  assert.deepEqual(dual.routes(media), ["east", "sv"]);
+  dual.miss("east");
+  dual.miss("east");
+  assert.deepEqual(dual.routes(media), ["sv"]);
+  const pool = new Scheduler(650, true, 6, false, origins);
+  assert.deepEqual(pool.routes(media), ["east", "west", "north", "sv"]);
+  pool.update("east", {
+    ...alive("hk"),
+    role: "east",
+    mbps: 5,
+    to_sv: 710000000,
+    from_sv: 300000000,
+  });
+  assert.equal(pool.usage("east"), 0.71);
+  assert.equal(pool.routes(media)[0], "west");
+  pool.miss("west");
+  pool.miss("west");
+  assert.equal(pool.routes(media)[0], "north");
+  const release = pool.reserve("north");
+  pool.account("north", 100000, 500);
+  assert.ok(pool.rates(1000).north > 0);
+  assert.equal(pool.status().north.downloads, 1);
+  release();
+  release();
+  assert.equal(pool.status().north.downloads, 0);
+  assert.throws(() => pool.update("north", alive("hk")));
+  const stats = new Diagnostics(pool.remotes);
+  stats.observe({
+    event: "media_request",
+    stage: "route",
+    route: "north",
+    status: 200,
+    ms: 246,
+  });
+  assert.equal(Reflect.get(stats.snapshot(), "north").p50, 246);
+});

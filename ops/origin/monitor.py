@@ -17,6 +17,9 @@ import time
 
 
 def targets(spec):
+    match = re.fullmatch(r"local-([1-9][0-9]{0,4})", spec)
+    if match and int(match[1]) <= 65535:
+        return {"local": f"http://127.0.0.1:{match[1]}/health"}
     if "_" in spec:
         hk, sh = map(ipaddress.IPv4Address, spec.split("_"))
         if hk == sh or not all(x in ipaddress.ip_network("100.64.0.0/10") for x in (hk, sh)):
@@ -99,7 +102,7 @@ def app_metrics(h):
 
 def probe(item):
     name, url = item
-    options = ["--head", "--output", "/dev/null"] if name == "site" else ["--max-filesize", "8192"]
+    options = ["--head", "--output", "/dev/null"] if name == "site" else ["--max-filesize", "262144"]
     if name == "local":
         options += ["-H", "X-Hongguo-Monitor: 1"]
     fmt = "\n%{http_code} %{time_namelookup} %{time_connect} %{time_appconnect} %{time_starttransfer}"
@@ -137,6 +140,12 @@ def probe(item):
                                   for k in ("cold", "cached", "source", "hk", "sh", "sv", "click",
                                             "new", "inflight", "resident", "disk") if k in h["recent"]}
                 data.update(app_metrics(h))
+                data["origins"] = {
+                    role: dict(path=x["path"], usage=float(x["usage"]), downloads=int(x["downloads"]))
+                    for role, x in h.get("origins", {}).items()
+                    if re.fullmatch("[a-z][a-z0-9-]{0,30}", role)
+                    and x.get("path") in ("offline", "direct", "relay", "idle", "unknown", "suspect", "probing")
+                }
                 recent = data["recent"]
                 hits = recent["cached"]["samples"]
                 data["frameCachePct"] = percent(hits, hits+recent["cold"]["samples"])
@@ -202,6 +211,13 @@ class Alerts:
                     tests[key+".startup"] = (n >= 5 and stats["p95"] > (8000 if key == "cold" else 4000), 2)
                 elif key in ("source", "sv", "hk", "sh"):
                     tests[key+".failures"] = (stats["failed"] >= 3 and stats["failed"] * 4 >= n, 2)
+        for role, item in local.get("origins", {}).items():
+            if role in probes:
+                continue
+            tests[role+".down"] = (item["path"] == "offline", 2)
+            tests[role+".relay"] = (item["path"] == "relay", 3)
+            for pct in (70, 85, 95):
+                tests[role+".traffic."+str(pct)] = (item["usage"]*100 >= pct, 1)
         hk = probes.get("hk", {})
         if local.get("hkBudget", 0) and "toSv" in hk:
             hk.update(forecast(hk, local["hkBudget"], local["bidirectional"], now))

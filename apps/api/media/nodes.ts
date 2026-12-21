@@ -1,11 +1,11 @@
-import { isIPv4 } from "node:net";
+import { parseOrigins, tailAddress, type Origin } from "./origins.ts";
 import { Readable } from "node:stream";
 import { ProxyAgent } from "undici";
 import { Fault, hash, number } from "../common.ts";
 
-export type Route = "sv" | "hk" | "sh";
+export type Route = string;
 export type RetryBudget = { used: number; tried?: Set<Route> };
-type Remote = Exclude<Route, "sv">;
+type Remote = string;
 type Trace = (fields: Record<string, unknown>) => void;
 type Health = {
   role: Remote;
@@ -35,13 +35,7 @@ export type Send = (
 ) => Promise<Response>;
 
 function address(ip: string) {
-  if (
-    !isIPv4(ip) ||
-    ip.split(".")[0] !== "100" ||
-    +ip.split(".")[1] < 64 ||
-    +ip.split(".")[1] > 127
-  )
-    throw Error("Invalid Tailscale IPv4");
+  if (!tailAddress(ip)) throw Error("Invalid Tailscale IPv4");
   const port = number("MEDIA_ORIGIN_PORT", 18443);
   if (port > 65535) throw Error("Invalid origin port");
   return "http://" + ip + ":" + port;
@@ -81,7 +75,9 @@ export class Scheduler {
   history = new Map<string, Outcome>();
   // Count actual requests here, including connection setup. Gateway active
   // also includes idle keep-alive tunnels and is sampled less frequently.
-  readonly downloads: Record<Route, number> = { sv: 0, hk: 0, sh: 0 };
+  readonly downloads: Record<Route, number>;
+  readonly remotes: string[];
+  private readonly pool?: Map<string, Origin>;
   private traffic = new Map<Route, { second: number; bytes: number }[]>();
   account(role: Route, n: number, now = performance.now()) {
     const buckets = this.traffic.get(role) ?? [];
@@ -106,9 +102,13 @@ export class Scheduler {
           0.008) /
           15,
       ) / 1000;
-    return { sv: rate("sv"), hk: rate("hk"), sh: rate("sh") };
+    return Object.fromEntries(
+      Object.keys(this.downloads).map((k) => [k, rate(k)]),
+    );
   }
   reserve(role: Route) {
+    if (!Object.hasOwn(this.downloads, role))
+      throw Error("Unknown media route");
     this.downloads[role]++;
     let held = true;
     return () => {
@@ -132,8 +132,14 @@ export class Scheduler {
     bidirectional = true,
     shMbps = 6,
     comparePaths = process.env.MEDIA_COMPARE_PATHS === "1",
+    origins?: Origin[],
   ) {
-    this.comparePaths = comparePaths;
+    this.pool = origins && new Map(origins.map((item) => [item.name, item]));
+    this.remotes = this.pool ? Array.from(this.pool.keys()) : ["hk", "sh"];
+    this.downloads = Object.fromEntries(
+      ["sv", ...this.remotes].map((k) => [k, 0]),
+    );
+    this.comparePaths = !this.pool && comparePaths;
     if (!Number.isFinite(shMbps) || shMbps <= 0)
       throw Error("Invalid Shanghai link speed");
     if (!Number.isFinite(gb) || gb <= 0) throw Error("Invalid HK quota");
@@ -170,10 +176,29 @@ export class Scheduler {
         h.path === "relay" ? this.readings.get(role)?.relaySince || now : 0,
     });
   }
-  usage() {
-    const h = this.readings.get("hk");
+  usage(role = "hk") {
+    const h = this.readings.get(role);
     if (!h) return 0;
-    return (h.to_sv + (this.double ? h.to_sv + 2 * h.from_sv : 0)) / this.quota;
+    const node = this.pool?.get(role);
+    const quota = this.pool
+      ? (node?.monthly_traffic_gb ?? 0) * 1e9
+      : role === "hk"
+        ? this.quota
+        : 0;
+    const both = this.pool ? node?.bidirectional !== false : this.double;
+    return quota ? (h.to_sv + (both ? h.to_sv + 2 * h.from_sv : 0)) / quota : 0;
+  }
+  status() {
+    return Object.fromEntries(
+      this.remotes.map((name) => [
+        name,
+        {
+          path: this.state(name),
+          usage: this.usage(name),
+          downloads: this.downloads[name],
+        },
+      ]),
+    );
   }
   routes(
     host: string,
@@ -182,7 +207,9 @@ export class Scheduler {
     tried?: ReadonlySet<Route>,
   ): Route[] {
     const remote = /^v(?:26|5)-/.test(host);
-    const plan: Route[] = remote ? ["hk", "sh", "sv"] : ["sv", "hk", "sh"];
+    const plan: Route[] = remote
+      ? [...this.remotes, "sv"]
+      : ["sv", ...this.remotes];
     // In the comparison group only, give more weight to a second
     // consistent reading when both gateways have fresh, direct paths.
     const compare =
@@ -206,17 +233,28 @@ export class Scheduler {
         );
       });
     const score = (role: Route) => {
-      let n = plan.indexOf(role) * 100;
+      const node = this.pool?.get(role);
+      // Custom gateways share a preference tier. Configuration order only
+      // breaks ties. Keep the original hk/sh policy for legacy deployments.
+      let n = this.pool
+        ? (role === "sv") === remote
+          ? 100
+          : 0
+        : plan.indexOf(role) * 100;
       const concurrent = this.downloads[role];
       // Soft cost only. A busy route remains usable if alternatives fail.
       n += Math.min(
         165,
         concurrent *
-          (role === "sh"
-            ? Math.min(120, 420 / this.shMbps)
-            : role === "hk"
-              ? 26
-              : 18),
+          (node
+            ? node.bandwidth_mbps
+              ? Math.min(120, Math.max(18, 420 / node.bandwidth_mbps))
+              : 26
+            : role === "sh"
+              ? Math.min(120, 420 / this.shMbps)
+              : role === "hk"
+                ? 26
+                : 18),
       );
       if (tried?.has(role)) n += 210;
       if (role !== "sv") {
@@ -229,9 +267,15 @@ export class Scheduler {
         // A probe measures the path to the gateway. Video timings below
         // also include TLS, the CDN and redirects. Never use a slot count.
         if (h?.rtt) n += Math.max(0, Math.min(140, (h.rtt - 450) / 7));
-        if (role === "hk" && h && h.active && h.mbps > 0)
+        if (node) {
+          if (node.bandwidth_mbps)
+            n += Math.min(150, (85 * (h?.mbps ?? 0)) / node.bandwidth_mbps);
+          if (h?.active && h.mbps > 0)
+            n += Math.min(80, (35 * h.active) / h.mbps);
+        }
+        if (!node && role === "hk" && h && h.active && h.mbps > 0)
           n += Math.min(80, (35 * h.active) / h.mbps);
-        if (role === "sh") {
+        if (!node && role === "sh") {
           const utilization = (h?.mbps ?? 0) / this.shMbps;
           n += Math.min(
             90,
@@ -291,7 +335,7 @@ export class Scheduler {
   ) {
     if (!backup) return 3500;
     const s = this.history.get(role + ":" + host);
-    if (role === "hk") {
+    if (!this.pool && role === "hk") {
       const link = this.readings.get("hk");
       // Only tighten a healthy direct path with a viable fallback. Let
       // proven slower paths finish instead of repeatedly cutting them off.
@@ -351,21 +395,33 @@ export function originAgent(uri: string) {
 class Fleet extends Scheduler {
   agents: Record<Remote, ProxyAgent>;
   urls: Record<Remote, string>;
-  constructor(hk: string, sh: string) {
+  constructor(origins?: Origin[]) {
     super(
       Number(process.env.MEDIA_HK_GB ?? 650),
       process.env.MEDIA_HK_BIDIRECTIONAL !== "0",
       Number(process.env.MEDIA_SH_MBPS ?? 6),
+      undefined,
+      origins,
     );
-    if (hk === sh || process.env.https_proxy)
+    const hk = process.env.MEDIA_HK_IP,
+      sh = process.env.MEDIA_SH_IP;
+    if (
+      process.env.https_proxy ||
+      (origins ? !!(hk || sh) : !hk || !sh || hk === sh)
+    )
       throw Error("Conflicting media nodes/proxy");
-    this.urls = { hk: address(hk), sh: address(sh) };
-    this.agents = {
-      hk: originAgent(this.urls.hk),
-      sh: originAgent(this.urls.sh),
-    };
+    const list = origins ?? [
+      { name: "hk", address: hk! },
+      { name: "sh", address: sh! },
+    ];
+    this.urls = Object.fromEntries(
+      list.map((x) => [x.name, address(x.address)]),
+    );
+    this.agents = Object.fromEntries(
+      this.remotes.map((name) => [name, originAgent(this.urls[name])]),
+    );
     const poll = () => {
-      for (const role of ["hk", "sh"] as const) void this.poll(role);
+      for (const role of this.remotes) void this.poll(role);
     };
     poll();
     setInterval(poll, 12000).unref();
@@ -391,11 +447,11 @@ class Fleet extends Scheduler {
     }
     const current = this.state(role);
     const h = this.readings.get(role);
-    const level = [95, 85, 70].find((x) => this.usage() * 100 >= x) ?? 0;
+    const level = [95, 85, 70].find((x) => this.usage(role) * 100 >= x) ?? 0;
     if (
       current !== previous ||
       oldMode !== h?.unlimited ||
-      (role === "hk" && level !== this.level)
+      level !== (this.level.get(role) ?? 0)
     ) {
       console.info(
         JSON.stringify({
@@ -408,14 +464,15 @@ class Fleet extends Scheduler {
           usageWarning: level,
         }),
       );
-      if (role === "hk") this.level = level;
+      this.level.set(role, level);
     }
   }
-  level = 0;
+  level = new Map<string, number>();
 }
-export const fleet =
-  process.env.MEDIA_HK_IP || process.env.MEDIA_SH_IP
-    ? new Fleet(process.env.MEDIA_HK_IP ?? "", process.env.MEDIA_SH_IP ?? "")
+export const fleet = process.env.MEDIA_ORIGINS
+  ? new Fleet(parseOrigins(process.env.MEDIA_ORIGINS))
+  : process.env.MEDIA_HK_IP || process.env.MEDIA_SH_IP
+    ? new Fleet()
     : undefined;
 
 // Each fresh connection attempt can change paths only on network failure.

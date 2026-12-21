@@ -1,6 +1,6 @@
 services:
   public:
     ports:
-      - "${PUBLIC_IP:?Set the host public IPv4 address}:443:443"
+      - "${PUBLIC_BIND:-${PUBLIC_IP:?Set the external IPv4 address}}:443:443"
     volumes:
       - ./ops/public.tls:/etc/caddy/public.tls:ro
