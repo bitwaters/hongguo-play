@@ -14,7 +14,7 @@ import { cloudflareVisitor } from "./cloudflare.ts";
 import { production, type Source, type Input } from "./catalog/index.ts";
 import { Store, range, type Open } from "./media/store.ts";
 import { Experience } from "./media/experience.ts";
-import { Diagnostics } from "./media/diagnostics.ts";
+import { Diagnostics, startupTimes } from "./media/diagnostics.ts";
 import { fleet } from "./media/nodes.ts";
 import { Sessions } from "./media/sessions.ts";
 import {
@@ -110,6 +110,7 @@ export function server(o: Options = {}) {
   };
   store.onEvent = log;
   const firstFrames = new WeakSet();
+  const firstRanges = new WeakSet();
   let errors = 0,
     limitedCount = 0,
     cpu = process.cpuUsage(),
@@ -413,17 +414,32 @@ export function server(o: Options = {}) {
     const start = performance.now();
     const body = payload(r);
     const key = experience.open(who, body.intent);
-    const p = await sessions.start(
-      who,
-      body,
-      r.id,
-      () => !reply.raw.destroyed && access.has(who.split(":")[1]),
-    );
+    const p = await sessions
+      .start(
+        who,
+        body,
+        r.id,
+        () => !reply.raw.destroyed && access.has(who.split(":")[1]),
+      )
+      .catch((e) => {
+        log({
+          event: "open-failed",
+          request: r.id,
+          intentTag: key?.slice(0, 16),
+          code: issue(e).code,
+          ms: Math.round(performance.now() - start),
+        });
+        throw e;
+      });
     const current = sessions.active.get(p.sessionId);
     if (key && current) intents.set(current, key);
     log({
       request: r.id,
       event: "open",
+      intentTag: key?.slice(0, 16),
+      jobRequest: current?.job.request,
+      disposition: current?.disposition,
+      ...current?.times,
       cacheHit: p.cacheHit,
       ms: Math.round(performance.now() - start),
     });
@@ -445,11 +461,19 @@ export function server(o: Options = {}) {
       throw bad();
     if (!firstFrames.has(s)) {
       firstFrames.add(s);
-      experience.frame(intents.get(s), m.recovered === true);
+      const intentKey = intents.get(s);
+      const firstPresentation = experience.frame(
+        intentKey,
+        m.recovered === true,
+      );
       s.job.presented = true;
       log({
         event: "first-frame",
         request: s.request,
+        intentTag: intentKey?.slice(0, 16),
+        jobRequest: s.job.request,
+        replacement: firstPresentation === false,
+        ...startupTimes(m),
         path: m.path,
         ms: m.ms,
         delivery: s.job.delivery,
@@ -482,6 +506,7 @@ export function server(o: Options = {}) {
     return reply.code(204).send();
   });
   app.get("/stream/:id", async (r, reply) => {
+    const started = performance.now();
     const who = owner(r),
       s = sessions.lookup(who, get(r), true),
       seq = ++s.seq;
@@ -526,6 +551,16 @@ export function server(o: Options = {}) {
         await store.waitReadable(s.job, reader, start, signal);
       } finally {
         s.waiting--;
+      }
+      if (r.method === "GET" && !firstRanges.has(s)) {
+        firstRanges.add(s);
+        log({
+          event: "first-readable",
+          request: s.request,
+          jobRequest: s.job.request,
+          ms: Math.round(performance.now() - started),
+          status,
+        });
       }
       if (status === 206)
         reply.header(

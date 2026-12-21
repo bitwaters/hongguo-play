@@ -50,7 +50,9 @@ export function capabilities(v: HTMLVideoElement, samples: number[]): Ability {
     samples,
   };
 }
+type Stage = "workerMs" | "rangeMs" | "indexMs" | "decoderMs" | "audioMs";
 type Measurement =
+  | { type: "stage"; name: Stage }
   | { type: "frame"; pts: number; missed: number }
   | { type: "progress" }
   | { type: "rate"; bps: number };
@@ -110,6 +112,8 @@ export function engine(
     writing = 0,
     rev = 0,
     intentAt = 0,
+    clickAt: number | undefined,
+    stages: Partial<Record<Stage | "sessionMs" | "requestMs", number>> = {},
     preparing = false,
     lastMove = 0,
     lastPage = 0,
@@ -152,8 +156,9 @@ export function engine(
     );
     if (state !== "sample") intent = "";
   }
-  function beginIntent() {
+  function beginIntent(at?: number) {
     sendReport("exit");
+    clickAt = at;
     report = freshReport();
     waitStart = 0;
     intent = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
@@ -353,7 +358,8 @@ export function engine(
       selected = chosen;
       presented.value = chosen;
       mode.value = requestedPath.value;
-      if (!report.started) {
+      const firstPresentation = !report.started;
+      if (firstPresentation) {
         report.started = true;
         report.first = report.retries === 0;
       }
@@ -361,6 +367,12 @@ export function engine(
       if (current)
         void api(current + "/measurement", "POST", {
           ms: Math.round(lastMove - intentAt),
+          ...stages,
+          ...(clickAt !== undefined &&
+            firstPresentation && {
+              clickMs: Math.round(lastMove - clickAt),
+              beforeMs: Math.round(intentAt - clickAt),
+            }),
           recovered: !report.first,
           path: wasSoft ? "hevc.js" : "native",
         }).catch(() => {});
@@ -594,6 +606,10 @@ export function engine(
           () => fail("当前片源不支持软解"),
           (data) => {
             if (!valid()) return;
+            if (data.type === "stage") {
+              stages[data.name] ??= Math.round(performance.now() - intentAt);
+              return;
+            }
             if (data.type === "frame") {
               displayed++;
               missed += data.missed;
@@ -935,6 +951,7 @@ export function engine(
         if (id === order && !signal.aborted)
           status.value = "连接时间较长，可手动重试";
       }, 8000);
+      stages = { requestMs: Math.round(performance.now() - intentAt) };
       const p = await api<Playback>(
         "playbacks",
         "POST",
@@ -964,6 +981,7 @@ export function engine(
         drop(activePath(p));
         return;
       }
+      stages.sessionMs = Math.round(performance.now() - intentAt);
       session.value = p;
       rev = 0;
       preparing = false;
@@ -1015,6 +1033,7 @@ export function engine(
   }
   function transaction() {
     intentAt = performance.now();
+    stages = {};
     order++;
     task.abort();
     task = new AbortController();
@@ -1133,10 +1152,11 @@ export function engine(
     ep: Episode,
     fresh = false,
     auto = false,
+    click?: number,
   ) {
     if (!video.value) return;
     if (live) write();
-    beginIntent();
+    beginIntent(click);
     transaction();
     const id = order;
     live = true;
@@ -1213,7 +1233,7 @@ export function engine(
     await connect();
   }
   function retry() {
-    beginIntent();
+    beginIntent(performance.now());
     transaction();
     retries = 0;
     rebuilt = false;

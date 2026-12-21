@@ -126,7 +126,14 @@ export class Scheduler {
   readonly quota: number;
   readonly double: boolean;
   readonly shMbps: number;
-  constructor(gb = 650, bidirectional = true, shMbps = 6) {
+  readonly comparePaths: boolean;
+  constructor(
+    gb = 650,
+    bidirectional = true,
+    shMbps = 6,
+    comparePaths = process.env.MEDIA_COMPARE_PATHS === "1",
+  ) {
+    this.comparePaths = comparePaths;
     if (!Number.isFinite(shMbps) || shMbps <= 0)
       throw Error("Invalid Shanghai link speed");
     if (!Number.isFinite(gb) || gb <= 0) throw Error("Invalid HK quota");
@@ -176,6 +183,28 @@ export class Scheduler {
   ): Route[] {
     const remote = /^v(?:26|5)-/.test(host);
     const plan: Route[] = remote ? ["hk", "sh", "sv"] : ["sv", "hk", "sh"];
+    // In the comparison group only, give more weight to a second
+    // consistent reading when both gateways have fresh, direct paths.
+    const compare =
+      this.comparePaths &&
+      remote &&
+      !warm &&
+      !this.downloads.sh &&
+      !tried?.size &&
+      (["hk", "sh"] as const).every((role) => {
+        const h = this.readings.get(role);
+        const s = this.history.get(role + ":" + host);
+        return (
+          this.state(role) === "direct" &&
+          h &&
+          now - h.at <= 40000 &&
+          (role !== "sh" || h.mbps < this.shMbps / 2) &&
+          s &&
+          s.until > now &&
+          s.samples >= 2 &&
+          !s.failures
+        );
+      });
     const score = (role: Route) => {
       let n = plan.indexOf(role) * 100;
       const concurrent = this.downloads[role];
@@ -228,7 +257,10 @@ export class Scheduler {
         if (!s.failures) {
           // Once several samples agree, a faster backup can outrank
           // the initial preference even if both paths are healthy.
-          const confidence = Math.min(1, s.samples / 3);
+          const confidence = Math.min(
+            1,
+            s.samples / (compare && role !== "sv" ? 2 : 3),
+          );
           n += Math.max(-95, Math.min(180, (s.ms - 1300) / 8)) * confidence;
           if (s.ms > 2200) n += 110;
         }
@@ -416,7 +448,14 @@ async function firstChunk(response: Response, signal: AbortSignal) {
   });
 }
 
+// An optional, small extension for a validated second hop. The sum of
+// all connection attempts and backoff remains bounded by the journey.
+const redirectGrace = Math.min(400, number("MEDIA_REDIRECT_GRACE_MS", 0, 0));
 export class Journey {
+  private serial = 0;
+  remainingMs() {
+    return Math.max(0, this.deadline - performance.now());
+  }
   private pinned?: Route;
   private release?: () => void;
   finish() {
@@ -432,6 +471,7 @@ export class Journey {
   private readonly warm: boolean;
   private readonly trace: Trace;
   private readonly perTry?: number;
+  private readonly graceMs: number;
   constructor(
     scheduler: Scheduler,
     send: Send,
@@ -439,6 +479,7 @@ export class Journey {
     trace: Trace,
     total = 8200,
     perTry?: number,
+    graceMs = redirectGrace,
   ) {
     this.scheduler = scheduler;
     this.send = send;
@@ -447,6 +488,7 @@ export class Journey {
     this.total = total;
     this.deadline = performance.now() + total;
     this.perTry = perTry;
+    this.graceMs = Math.min(400, Math.max(0, graceMs));
   }
   // A redirect chain or HTTP retry stays pinned. A broken body can release
   // the exit for a guarded Range resume, never for a parallel download.
@@ -483,54 +525,74 @@ export class Journey {
     parent: AbortSignal,
     work: (
       send: (url: string, init: RequestInit) => Promise<Response>,
+      attempt: { route: Route; attempt: number },
     ) => Promise<Response>,
     budget: RetryBudget,
     hasBackup = false,
     reserveForRefresh = false,
   ) {
-    if (this.pinned) {
-      const route = this.pinned;
-      return work((url, init) => this.send(route, url, init));
-    }
-    const routes = this.scheduler.routes(
-      host,
-      this.warm,
-      Date.now(),
-      budget.tried,
-    );
+    // A 503 can pin the route before any media arrives. Reuse its single
+    // reservation, not the old (already cleared) timer.
+    const fixed = this.pinned;
+    const routes = fixed
+      ? [fixed]
+      : this.scheduler.routes(host, this.warm, Date.now(), budget.tried);
     for (const [index, route] of routes.entries()) {
       parent.throwIfAborted();
       const start = performance.now(),
         remaining = this.deadline - start;
-      if (remaining <= 0) break;
+      if (remaining <= 0)
+        throw new Fault(504, "MEDIA_CONNECT_TIMEOUT", "媒体连接超时");
       if (index) {
         if (budget.used >= (hasBackup ? 1 : 2)) break;
         budget.used++;
       }
       const ctrl = new AbortController();
       const signal = AbortSignal.any([parent, ctrl.signal]);
+      const attemptId = { route, attempt: ++this.serial };
       const canSwitch =
-        budget.used < 2 && (index + 1 < routes.length || hasBackup);
-      const budgetMs = Math.min(
+        !fixed && budget.used < 2 && (index + 1 < routes.length || hasBackup);
+      let budgetMs = Math.min(
         remaining,
         this.perTry ?? this.scheduler.firstByteBudget(route, host, canSwitch),
       );
-      const timeout = setTimeout(
-        () =>
-          ctrl.abort(new Fault(504, "MEDIA_CONNECT_TIMEOUT", "媒体连接超时")),
-        budgetMs,
-      );
+      const expire = () =>
+        ctrl.abort(new Fault(504, "MEDIA_CONNECT_TIMEOUT", "媒体连接超时"));
+      let timeout = setTimeout(expire, budgetMs);
+      let redirect = false,
+        extended = false;
       let terminal = false,
         receivedHeaders = false;
       // Aborting a TLS handshake can complete late. Bound the caller's
       // wait as well, and prevent abandoned redirects from starting a hop.
-      const release = this.scheduler.reserve(route);
+      const release = this.release ?? this.scheduler.reserve(route);
       const cutoff = Promise.withResolvers<never>();
       const stop = () => cutoff.reject(signal.reason);
       signal.addEventListener("abort", stop, { once: true });
       try {
         const attempt = work(async (url, init) => {
           signal.throwIfAborted();
+          // follow() has just accepted the redirect URL. Allow progress
+          // on the first HK attempt only; never borrow the fallback's slot.
+          if (
+            redirect &&
+            !extended &&
+            this.graceMs &&
+            route === "hk" &&
+            canSwitch &&
+            budget.used === 0 &&
+            !this.warm &&
+            this.scheduler.state("hk") === "direct"
+          ) {
+            const elapsed = performance.now() - start;
+            const extra = Math.min(this.graceMs, remaining - budgetMs - 3500);
+            if (extra > 0 && elapsed < budgetMs && budgetMs - elapsed < 800) {
+              clearTimeout(timeout);
+              budgetMs += extra;
+              extended = true;
+              timeout = setTimeout(expire, budgetMs - elapsed);
+            }
+          }
           const r = await this.send(route, url, {
             ...init,
             signal: init.signal
@@ -542,12 +604,11 @@ export class Journey {
             throw signal.reason;
           }
           receivedHeaders = true;
+          redirect = [301, 302, 303, 307, 308].includes(r.status);
           terminal =
-            (r.status !== 200 &&
-              ![301, 302, 303, 307, 308].includes(r.status)) ||
-            r.headers.has("retry-after");
+            (r.status !== 200 && !redirect) || r.headers.has("retry-after");
           return r;
-        }).then((r) => firstChunk(r, signal));
+        }, attemptId).then((r) => firstChunk(r, signal));
         const ready = await Promise.race([attempt, cutoff.promise]);
         signal.throwIfAborted();
         this.pinned = route;
@@ -558,7 +619,8 @@ export class Journey {
         if (ready.status === 200) this.scheduler.note(route, host, ms, true);
         this.trace({
           stage: "route",
-          route,
+          ...attemptId,
+          extended,
           host: hash(host).slice(0, 12),
           ms,
           budgetMs: Math.round(budgetMs),
@@ -577,12 +639,17 @@ export class Journey {
         this.scheduler.note(route, host, ms, false);
         this.trace({
           stage: "route",
-          route,
+          ...attemptId,
+          extended,
           host: hash(host).slice(0, 12),
           ms,
           budgetMs: Math.round(budgetMs),
           code: ctrl.signal.aborted ? "TIMEOUT" : "NETWORK",
         });
+        if (fixed) {
+          ctrl.abort();
+          throw new Fault(504, "MEDIA_CONNECT_TIMEOUT", "媒体连接超时");
+        }
         // A hard connection failure before headers can try a distinct
         // backup immediately. Keep the final attempt for a fresh descriptor
         // (or next-episode compensation) if that connection also fails.

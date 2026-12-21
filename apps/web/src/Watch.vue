@@ -34,7 +34,15 @@ import {
 } from "lucide-vue-next";
 import type { Details, Episode } from "../../../packages/contracts/index.ts";
 import { side } from "../../../packages/contracts/index.ts";
-import { info, prefs, toggle as saveShow, library, clock } from "./data";
+import {
+  info,
+  markPlayback,
+  takePlayback,
+  prefs,
+  toggle as saveShow,
+  library,
+  clock,
+} from "./data";
 import { engine } from "./playback";
 import Episodes from "./Episodes.vue";
 const route = useRoute(),
@@ -94,6 +102,7 @@ function choose(ep?: Episode, automatic = false) {
     if (v.value?.ended) p.retry();
     return;
   }
+  if (!automatic) markPlayback(paths.value, ep.id);
   autoTo = automatic ? ep.id : "";
   void router.replace("/watch/" + paths.value + "/" + ep.id);
 }
@@ -107,11 +116,16 @@ async function load() {
   const id = String(route.params.show),
     epId = String(route.params.episode),
     n = ++seq;
+  const click = takePlayback(id, epId);
   err.value = "";
   try {
-    if (details.value?.meta.id !== id) {
+    if (
+      details.value?.meta.id !== id ||
+      !details.value.episodes.some((e) => e.id === epId && e.available) ||
+      !active.value
+    ) {
       p.stop();
-      const d = await info(id);
+      const d = await info(id, { episode: epId });
       if (n !== seq) return;
       details.value = d;
     }
@@ -123,7 +137,13 @@ async function load() {
     }
     const auto = ep.id === autoTo;
     autoTo = "";
-    await p.start(details.value, ep, route.query.start === "1" || auto, auto);
+    await p.start(
+      details.value,
+      ep,
+      route.query.start === "1" || auto,
+      auto,
+      click,
+    );
     if (
       session.value &&
       settings.value.quality &&

@@ -8,11 +8,27 @@ import {
   type Playback,
   type Failure,
 } from "../../../packages/contracts/index.ts";
-import { bad, Fault, issue, limited, number, unavailable } from "../common.ts";
+import {
+  bad,
+  Fault,
+  issue,
+  limited,
+  type MemoState,
+  number,
+  unavailable,
+} from "../common.ts";
 import { Store, type Job, type Disposition } from "./store.ts";
 const lostEndpoints = (code?: string) =>
   code === "MEDIA_ENDPOINTS_FAILED" || code === "MEDIA_BACKUP_COOLDOWN";
+type OpenTimes = {
+  detailMs?: number;
+  resolveMs?: number;
+  attachMs?: number;
+  scanMs?: number;
+  descriptor?: MemoState;
+};
 export type Session = {
+  times: OpenTimes;
   id: string;
   request: string;
   waiting: number;
@@ -171,6 +187,7 @@ export class Sessions {
     ability: Ability,
     quality: number,
     failed?: Session,
+    times: OpenTimes = {},
   ) {
     if (
       !ability ||
@@ -191,7 +208,9 @@ export class Sessions {
     )
       throw bad();
     if (ability.samples.some((x) => !Number.isFinite(x) || x <= 0)) throw bad();
+    const at = performance.now();
     const details = await this.source.detail(show);
+    times.detailMs = Math.round(performance.now() - at);
     const ep = details.episodes.find((e) => e.id === id && e.available);
     if (!ep) throw unavailable();
     // Only start() can supply the same visitor's failed session for this episode.
@@ -200,13 +219,22 @@ export class Sessions {
       lostEndpoints(failed.failure?.errorCode) &&
       !failed.job.media.recovery &&
       failed.job.retryBudget.used < 2;
-    const rows = await this.source.resolve(show, ep, failedPair).catch((e) => {
-      if (failed && e instanceof Fault && e.code === "SOURCE_NETWORK") {
-        // A failed refresh may only reuse a representation already listed
-        // for this visitor and episode. Never fall back after a denial.
-        const existing = this.store
-          .cached(show, id)
-          .filter(
+    const fallback = async () => {
+      const started = performance.now();
+      const matches = await this.store.cached(show, id);
+      times.scanMs = Math.round(performance.now() - started);
+      return matches;
+    };
+    const resolving = performance.now();
+    const rows = await this.source
+      .resolve(show, ep, failedPair, (state) => {
+        times.descriptor = state;
+      })
+      .catch(async (e) => {
+        if (failed && e instanceof Fault && e.code === "SOURCE_NETWORK") {
+          // A failed refresh may only reuse a representation already listed
+          // for this visitor and episode. Never fall back after a denial.
+          const existing = (await fallback()).filter(
             ({ track }) =>
               (!quality || side(track) === quality) &&
               failed.tracks.some(
@@ -215,17 +243,21 @@ export class Sessions {
                   t.resourceVersion === track.resourceVersion,
               ),
           );
-        if (existing.length) return existing;
-      }
-      if (
-        e instanceof Fault &&
-        ["SOURCE_EMPTY", "SOURCE_COOLDOWN"].includes(e.code)
-      ) {
-        const existing = this.store.cached(show, id);
-        if (existing.length) return existing;
-      }
-      throw e;
-    });
+          if (existing.length) return existing;
+        }
+        if (
+          e instanceof Fault &&
+          ["SOURCE_EMPTY", "SOURCE_COOLDOWN"].includes(e.code)
+        ) {
+          const existing = await fallback();
+          if (existing.length) return existing;
+        }
+        throw e;
+      });
+    times.resolveMs = Math.max(
+      0,
+      Math.round(performance.now() - resolving) - (times.scanMs ?? 0),
+    );
     const tracks = rows.map((m) => m.track).filter((t) => usable(t, ability));
     const chosen = choose(tracks, ability, quality);
     if (!chosen)
@@ -243,7 +275,7 @@ export class Sessions {
           (m) => tracks.includes(m.track) && side(m.track) <= side(chosen),
         )
         .sort((a, b) => side(b.track) - side(a.track));
-      const cached = this.store.cached(show, id);
+      const cached = await fallback();
       const hit = options.find((m) =>
         cached.some(
           (c) =>
@@ -320,12 +352,14 @@ export class Sessions {
         lostEndpoints(prior.failure?.errorCode)
           ? prior
           : undefined;
+      const times: OpenTimes = {};
       const { media, tracks } = await this.select(
         seriesId,
         episodeId,
         ability,
         quality,
         failed,
+        times,
       );
       const admit = () => {
         if (prior?.state === "closed")
@@ -338,6 +372,7 @@ export class Sessions {
           throw limited();
       };
       admit();
+      const attaching = performance.now();
       const { job, disposition } = await this.store.attach(
         seriesId,
         episodeId,
@@ -351,6 +386,7 @@ export class Sessions {
             }
           : retryCount,
       );
+      times.attachMs = Math.round(performance.now() - attaching);
       // The request or the replaced session may have closed during validation.
       try {
         admit();
@@ -359,6 +395,7 @@ export class Sessions {
         throw error;
       }
       const s: Session = {
+        times,
         id: randomUUID(),
         request,
         waiting: 0,
@@ -464,7 +501,7 @@ export class Sessions {
         input.episodeId,
         media,
         true,
-        s.request,
+        randomUUID(),
         downshift ? s.job.retryBudget.used : 0,
         !downshift,
       );
@@ -472,6 +509,13 @@ export class Sessions {
       return { state: "skipped" };
     }
     const { job, disposition } = attached;
+    this.store.onEvent?.({
+      event: "warm_attach",
+      request: s.request,
+      jobRequest: job.request,
+      disposition,
+      downshift,
+    });
     if (s.stop.signal.aborted || s.warm || s.expires <= Date.now()) {
       this.store.detach(job, true);
       return { state: "skipped" };

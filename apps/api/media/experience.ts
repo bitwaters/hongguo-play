@@ -4,6 +4,7 @@ import { bad } from "../common.ts";
 type Intent = {
   at: number;
   opens: number;
+  measured?: boolean;
   first: boolean;
   started: boolean;
   closed: boolean;
@@ -60,12 +61,17 @@ export class Experience {
     entry.opens++;
     return key;
   }
-  frame(key: string | undefined, recovered = false) {
+  frame(key: string | undefined, recovered = false, measurement = true) {
     if (!key) return;
     const entry = this.intents.get(key);
-    if (!entry || entry.started) return;
-    entry.started = true;
-    entry.first = entry.opens === 1 && !recovered;
+    if (!entry) return;
+    const firstMeasurement = !entry.measured;
+    if (measurement) entry.measured = true;
+    if (!entry.started) {
+      entry.started = true;
+      entry.first = entry.opens === 1 && !recovered;
+    }
+    return firstMeasurement;
   }
   report(owner: string, data: Record<string, unknown>) {
     const key = this.key(owner, data.intent);
@@ -88,7 +94,7 @@ export class Experience {
     const entry = this.intents.get(key);
     if (!entry) return;
     // Cumulative counters tolerate repeated, delayed and reordered reports.
-    if (data.started) this.frame(key, !data.first);
+    if (data.started) this.frame(key, !data.first, false);
     for (const field of fields)
       entry[field] = Math.max(entry[field], data[field] as number);
     if (data.state !== "sample" && !entry.closed) {

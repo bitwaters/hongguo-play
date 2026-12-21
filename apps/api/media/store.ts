@@ -1,9 +1,12 @@
-import { setTimeout as wait } from "node:timers/promises";
+import {
+  setTimeout as wait,
+  setImmediate as yieldToIO,
+} from "node:timers/promises";
 import type { RetryBudget } from "./nodes.ts";
 import { download, retryDelay } from "./transport.ts";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
-import { open } from "node:fs/promises";
+import { open, readdir, stat } from "node:fs/promises";
 import { totalmem } from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
@@ -69,7 +72,7 @@ function validate(file: string) {
   const f = fs.openSync(file, "r");
   try {
     const size = fs.fstatSync(f).size;
-    const reader = new mp4.FileHeadReader(f);
+    const reader = new mp4.FileHeadReader(f, { strictIO: true });
     const moov = mp4.findMoov(reader, size);
     if (!moov || moov.size > 16 * MiB || moov.start + moov.size > size)
       throw new InvalidCache("invalid index");
@@ -79,8 +82,11 @@ function validate(file: string) {
       const h = reader(pos, Math.min(size - pos, 16));
       if (h.length < 8) throw new InvalidCache("short header");
       let len = h.readUInt32BE(0);
-      if (len === 1) len = Number(h.readBigUInt64BE(8));
-      else if (!len) len = size - pos;
+      if (len === 1) {
+        if (h.length < 16) throw new InvalidCache("short extended header");
+        len = Number(h.readBigUInt64BE(8));
+        if (len < 16) throw new InvalidCache("invalid extended header");
+      } else if (!len) len = size - pos;
       if (len < 8 || len > size - pos) throw new InvalidCache("bad size");
       body ||= h.toString("latin1", 4, 8) === "mdat" && len > 8;
       pos += len;
@@ -225,28 +231,59 @@ export class Store {
       if (!(e instanceof Fault && e.status === 507)) throw e;
     }
   }
-  // During a transient outage only a previously validated, unexpired file can be used.
-  cached(show: string, ep: string): Media[] {
-    const result: { m: Media; time: number }[] = [];
-    for (const name of fs.readdirSync(this.root)) {
-      if (!/^[a-f0-9]{64}\.mp4\.json$/.test(name)) continue;
+  // Coalesce outage lookups across episodes, without retaining metadata
+  // beyond the scan. Exact disk opens still verify the file and its digest.
+  private scanning?: Promise<Map<string, { name: string; media: Media }[]>>;
+  private async scanIndexes() {
+    const byEpisode = new Map<string, { name: string; media: Media }[]>();
+    const names = (await readdir(this.root)).filter((name) =>
+      /^[a-f0-9]{64}\.mp4\.json$/.test(name),
+    );
+    const read = (name: string) => {
       try {
-        const full = path.join(this.root, name),
-          info = JSON.parse(fs.readFileSync(full, "utf8"));
-        if (
-          info.schema !== 1 ||
-          info.series !== hash(show) ||
-          info.episode !== hash(ep)
-        )
-          continue;
-        const m = {
-          url: "",
-          track: info.track,
-          encrypt: info.encrypted,
-          cachedOnly: true,
-        };
+        const info = JSON.parse(
+          fs.readFileSync(path.join(this.root, name), "utf8"),
+        );
+        if (info.schema !== 1 || !info.track) return;
+        const key = info.series + ":" + info.episode;
+        const list = byEpisode.get(key) ?? [];
+        list.push({
+          name,
+          media: {
+            url: "",
+            track: info.track,
+            encrypt: info.encrypted,
+            cachedOnly: true,
+          },
+        });
+        byEpisode.set(key, list);
+      } catch {
+        // A sidecar may expire during the scan.
+      }
+    };
+    // Sidecars are tiny. Yield between short batches instead of queuing
+    // thousands of independent opens and reads on the shared I/O pool.
+    let slice = performance.now();
+    for (const name of names) {
+      read(name);
+      if (performance.now() - slice >= 2) {
+        await yieldToIO();
+        slice = performance.now();
+      }
+    }
+    return byEpisode;
+  }
+  async cached(show: string, ep: string): Promise<Media[]> {
+    const result: { m: Media; time: number }[] = [];
+    const index = await (this.scanning ??= this.scanIndexes().finally(() => {
+      this.scanning = undefined;
+    }));
+    for (const { name, media: m } of index.get(hash(show) + ":" + hash(ep)) ??
+      []) {
+      try {
+        const full = path.join(this.root, name);
         if (cacheKey(show, ep, m) + ".mp4.json" !== name) continue;
-        const time = fs.statSync(full.slice(0, -5)).mtimeMs;
+        const time = (await stat(full.slice(0, -5))).mtimeMs;
         if (Date.now() - time < this.ttl) result.push({ m, time });
       } catch {
         /* incomplete or incompatible sidecar */
@@ -319,7 +356,9 @@ export class Store {
   ) {
     let size: number;
     try {
-      if (Date.now() - fs.statSync(dest).mtimeMs >= this.ttl)
+      const file = fs.statSync(dest, { throwIfNoEntry: false });
+      if (!file) return;
+      if (Date.now() - file.mtimeMs >= this.ttl)
         throw new InvalidCache("expired cache");
       size = validate(dest);
       if (!media.encrypt && media.track.bytes && size !== media.track.bytes)
@@ -336,7 +375,10 @@ export class Store {
           throw new InvalidCache("cache checksum");
       } else await publishIndex(dest, show, ep, media);
     } catch (e) {
-      if (!(e instanceof InvalidCache)) throw e;
+      if (!(e instanceof InvalidCache)) {
+        this.onEvent?.({ event: "cache_read_failed", code: "CACHE_IO" });
+        throw new Fault(503, "CACHE_IO", "缓存读取暂时失败，请稍后重试", 1000);
+      }
       fs.rmSync(dest, { force: true });
       fs.rmSync(dest + ".json", { force: true });
       return;
@@ -360,7 +402,7 @@ export class Store {
     const key = cacheKey(show, ep, media);
     const dest = path.join(this.root, key + ".mp4");
     let size: number | undefined;
-    if (!this.jobs.has(key) && fs.statSync(dest, { throwIfNoEntry: false })) {
+    if (!this.jobs.has(key)) {
       let check = this.checks.get(key);
       if (!check) {
         check = this.validateCache(dest, show, ep, media);

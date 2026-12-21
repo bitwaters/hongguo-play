@@ -134,7 +134,8 @@ def probe(item):
                             hkBudget=int(h.get("hkBudget", 0)), bidirectional=bool(h.get("bidirectional", True)))
                 data["recent"] = {k: {field: int(h["recent"][k][field] or 0)
                                       for field in ("samples", "failed", "p50", "p95")}
-                                  for k in ("cold", "cached", "source", "hk", "sh", "sv")}
+                                  for k in ("cold", "cached", "source", "hk", "sh", "sv", "click",
+                                            "new", "inflight", "resident", "disk") if k in h["recent"]}
                 data.update(app_metrics(h))
                 recent = data["recent"]
                 hits = recent["cached"]["samples"]
@@ -199,7 +200,7 @@ class Alerts:
                 n = stats["samples"]
                 if key in ("cold", "cached"):
                     tests[key+".startup"] = (n >= 5 and stats["p95"] > (8000 if key == "cold" else 4000), 2)
-                else:
+                elif key in ("source", "sv", "hk", "sh"):
                     tests[key+".failures"] = (stats["failed"] >= 3 and stats["failed"] * 4 >= n, 2)
         hk = probes.get("hk", {})
         if local.get("hkBudget", 0) and "toSv" in hk:

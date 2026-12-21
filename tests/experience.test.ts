@@ -95,3 +95,11 @@ test("visitor boundaries, malformed reports, old clients, memory bound and zero 
   for (let i = 0; i < 4100; i++) e.open(String(i), intent, 3);
   assert.equal(e.snapshot(4).attempts, 4096);
 });
+
+test("a delayed measurement after a heartbeat still records exactly one first frame", () => {
+  const e = new Experience();
+  const key = e.open("owner", intent);
+  e.report("owner", { ...event, state: "sample", started: true, first: true });
+  assert.equal(e.frame(key), true);
+  assert.equal(e.frame(e.open("owner", intent), true), false);
+});

@@ -3,6 +3,7 @@ WORKDIR /app
 COPY package*.json ./
 RUN --mount=type=secret,id=proxy_ca if [ -s /run/secrets/proxy_ca ]; then export NODE_USE_ENV_PROXY=1 NODE_EXTRA_CA_CERTS=/run/secrets/proxy_ca; fi && npm ci --no-audit --no-fund
 COPY . .
+ARG HG_SERIAL_DECODER=0
 RUN npm run build && npm prune --offline --omit=dev --no-audit --no-fund \
     && mkdir -p /release/data /release/app/apps/web /release/app/packages /release/app/ops \
     && chmod 0700 /release/data \

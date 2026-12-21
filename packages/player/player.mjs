@@ -8,6 +8,22 @@ const EARLY_US = 5000;
 // Use a spare refresh to present the previous frame when it is still within the A/V budget.
 const MAX_LAG_US = 32500;
 
+// One compiled module per page. Each worker still owns its instance, memory,
+// frame queue and lifetime. Never fetch the decoder on the native path.
+let compiled;
+function compileDecoder() {
+  if (!compiled) {
+    const url = new URL('./vendor/hevc-decode.wasm', import.meta.url);
+    compiled = fetch(url).then(async response => {
+      if (!response.ok) throw Error('无法加载 HEVC 解码器');
+      if (WebAssembly.compileStreaming && response.headers.get('content-type')?.split(';')[0] === 'application/wasm')
+        return WebAssembly.compileStreaming(response);
+      return WebAssembly.compile(await response.arrayBuffer());
+    }).catch(error => { compiled = undefined; throw error; });
+  }
+  return compiled;
+}
+
 export function startSoftwareVideo(video, canvas, resume, status, fail, url, native, measure = () => {}) {
   const ctx = canvas.getContext('2d', { alpha: false });
   if (!ctx) throw Error('浏览器不支持 Canvas');
@@ -169,6 +185,7 @@ export function startSoftwareVideo(video, canvas, resume, status, fail, url, nat
         video.paused || video.ended || lastEnd < 0) return;
     if (video.currentTime * 1e6 - lastEnd > 100000) seek();
   }, options);
+  video.addEventListener('loadeddata', () => measure({type:'stage',name:'audioMs'}), options);
   video.addEventListener('seeking', seek, options);
   video.addEventListener('play', () => {
     if (waiting) { resume = true; video.pause(); }
@@ -177,7 +194,12 @@ export function startSoftwareVideo(video, canvas, resume, status, fail, url, nat
   worker.onerror = () => error('无法加载 HEVC 解码器');
   worker.onmessage = ({ data }) => {
     if (stopped) { data.frame?.close(); return; }
-    if (data.type === 'rate' || data.type === 'progress') { measure(data); return; }
+    if (data.type === 'rate' || data.type === 'stage') { measure(data); return; }
+    if (data.type === 'progress') {
+      if (!ready) measure({type:'stage',name:'rangeMs'});
+      measure(data);
+      return;
+    }
     if (data.type === 'error') { error(data.message, data.kind==='network'?{http:data.http||502,retry:data.retry||0}:undefined); return; }
     if (data.type === 'native') {
       stop();
@@ -209,7 +231,18 @@ export function startSoftwareVideo(video, canvas, resume, status, fail, url, nat
       if (!queue.length && lastEnd < 0 && video.duration - video.currentTime > 0.1) error('没有可显示的视频帧');
     }
   };
-  worker.postMessage({ type: 'open', url: url || video.currentSrc || video.src });
+  const parallel = typeof __PARALLEL_DECODER__ !== 'undefined' && __PARALLEL_DECODER__;
+  worker.postMessage({ type: 'open', parallel, url: url || video.currentSrc || video.src });
+  if (parallel) {
+    compileDecoder().then(module => {
+      if (!stopped) worker.postMessage({ type: 'module', module });
+    }).catch(e => {
+      if (stopped) return;
+      // Old runtimes may support Worker and WASM but not cloning modules.
+      if (e.name === 'DataCloneError') worker.postMessage({ type: 'module' });
+      else error('无法加载 HEVC 解码器');
+    });
+  }
   raf = requestAnimationFrame(tick);
   return stop;
 }

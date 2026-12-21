@@ -251,10 +251,12 @@ export async function download(
   async function retry(reason: string, differentHost = false) {
     if (budget.used >= 2) return false;
     signal.throwIfAborted();
-    const retries = ++budget.used;
+    const retries = budget.used + 1;
     // Only a pre-response reset/refusal can switch to a new host. There is
     // no Retry-After to honor on a connection that received no response.
     const waitMs = (policy.backoffMs ?? (differentHost ? 250 : 1000)) * retries;
+    if (journey && waitMs >= journey.remainingMs()) return false;
+    budget.used = retries;
     trace({
       stage: "retry",
       attempt: retries,
@@ -271,7 +273,7 @@ export async function download(
       return await journey.run(
         initial.hostname,
         signal,
-        (send) => follow(offset, send),
+        (send, attempt) => follow(offset, send, attempt),
         budget,
         !!alternate && alternate !== initial.href,
         separateHosts &&
@@ -301,6 +303,7 @@ export async function download(
   async function follow(
     offset: number | null,
     send: Request,
+    attempt?: { route: string; attempt: number },
   ): Promise<Response> {
     let u = initial;
     if (offset === null) started = performance.now();
@@ -327,6 +330,7 @@ export async function download(
       const start = performance.now();
       const fields = {
         stage: "headers",
+        ...attempt,
         hop,
         host: hash(u.hostname).slice(0, 12),
         offset,

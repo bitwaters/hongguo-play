@@ -347,3 +347,104 @@ test("V2.3 downloads release failed and cancelled attempts and keep the winning 
     0,
   );
 });
+
+test("pinned 503 retries retain one reservation and share the first byte deadline", async () => {
+  const s = new Scheduler();
+  const attempts: Record<string, unknown>[] = [];
+  let tries = 0;
+  const j = new Journey(
+    s,
+    async (route) => {
+      assert.equal(route, "hk");
+      assert.equal(s.downloads.hk, 1);
+      if (++tries === 1) return new Response(null, { status: 503 });
+      return new Response(new ReadableStream());
+    },
+    false,
+    (x) => attempts.push(x),
+    180,
+    1000,
+  );
+  try {
+    assert.equal((await driver(j)).status, 503);
+    await assert.rejects(driver(j, { used: 1 }), {
+      code: "MEDIA_CONNECT_TIMEOUT",
+    });
+    assert.deepEqual(
+      attempts.map((x) => [x.attempt, x.route, x.status ?? x.code]),
+      [
+        [1, "hk", 503],
+        [2, "hk", "TIMEOUT"],
+      ],
+    );
+    assert.ok(Number(attempts[1].budgetMs) <= 180);
+    assert.equal(tries, 2);
+  } finally {
+    j.finish();
+  }
+  assert.deepEqual(s.downloads, { hk: 0, sh: 0, sv: 0 });
+});
+
+test("bounded progress grace only applies to a second hop on a direct foreground request", async () => {
+  for (const [path, warm, total, extra] of [
+    ["direct", false, 8200, 300],
+    ["relay", false, 8200, 0],
+    ["direct", true, 8200, 0],
+    ["direct", false, 3800, 0],
+  ] as const) {
+    const s = new Scheduler();
+    s.update("hk", alive("hk", path));
+    s.update("sh", alive("sh", "offline"));
+    const trace: Record<string, unknown>[] = [];
+    let sent = 0;
+    const j = new Journey(
+      s,
+      async () => new Response(null, { status: ++sent === 1 ? 302 : 403 }),
+      warm,
+      (x) => trace.push(x),
+      total,
+      500,
+      300,
+    );
+    const response = await j.run(
+      media,
+      new AbortController().signal,
+      async (send) => {
+        await send("https://" + media + "/a", {});
+        return send("https://" + media + "/b", {});
+      },
+      { used: 0 },
+    );
+    j.finish();
+    assert.equal(response.status, 403);
+    assert.equal(sent, 2);
+    assert.equal(trace.length, 1);
+    assert.equal(trace[0].budgetMs, 500 + extra);
+    assert.equal(trace[0].extended, !!extra);
+  }
+});
+
+test("experimental comparison requires two recent samples at both idle direct exits", () => {
+  for (const enabled of [false, true]) {
+    const s = new Scheduler(650, true, 6, enabled);
+    s.update("hk", alive("hk"));
+    s.update("sh", alive("sh"));
+    for (let i = 0; i < 2; i++) {
+      assert.equal(s.routes(media)[0], "hk");
+      s.note("hk", media, 1850, true);
+      s.note("sh", media, 860, true);
+    }
+    assert.equal(s.routes(media)[0], enabled ? "sh" : "hk");
+    assert.equal(s.routes(media, true)[0], "hk");
+    assert.equal(s.routes("v26-other.example")[0], "hk");
+    const release = s.reserve("sh");
+    assert.equal(s.routes(media)[0], "hk");
+    release();
+    s.update("sh", { ...alive("sh"), mbps: 4 });
+    assert.equal(s.routes(media)[0], "hk");
+    const later = Date.now() + 301000;
+    s.update("hk", alive("hk"), later);
+    s.update("sh", alive("sh"), later);
+    assert.equal(s.routes(media, false, later)[0], "hk");
+  }
+});

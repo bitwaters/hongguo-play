@@ -17,14 +17,25 @@ let pages, track, fragment, decoder, timeline, cursor, target;
 let epoch = 0, credit = 0, scheduled = false, flushed = false;
 let pending = [];
 
-async function open(url) {
+let supplyModule;
+const moduleReady = new Promise(resolve => { supplyModule = resolve; });
+const stage = name => postMessage({type: 'stage', name});
+async function open(url, parallel) {
+  stage('workerMs');
   pages = new MediaPages(url);
   // This worker exists only on the HEVC software path. Share the same module
   // promise with HEVCDecoder.create while fetching the first media page.
-  void loadDecoder({locateFile:()=>decoderOptions.wasmBinaryUrl})
-    .catch(()=>{}); // The regular create call reports failures through the player.
+  if (!parallel) supplyModule();
+  moduleReady.then(module => loadDecoder(module ? {
+    instantiateWasm(imports, receive) {
+      const instance = new WebAssembly.Instance(module, imports);
+      receive(instance, module);
+      return instance.exports;
+    },
+  } : {locateFile:()=>decoderOptions.wasmBinaryUrl})).then(() => stage('decoderMs'), fail);
   const tracks = await openTracks(pages);
   if (!tracks) return postMessage({ type: 'native' });
+  stage('indexMs');
   track = tracks.video;
   fragment = tracks.fragment;
   postMessage({ type: 'ready', audio: tracks.info }, [tracks.info.init]);
@@ -45,6 +56,8 @@ async function seek(data) {
   epoch = data.epoch;
   release();
   // A second seek may arrive during the initial WASM download.
+  await moduleReady;
+  if (data.epoch !== epoch) return;
   const next = await HEVCDecoder.create(decoderOptions).catch(() => {
     throw Error('无法加载 hevc.js 解码器，请检查网络与浏览器的 WebAssembly 支持');
   });
@@ -134,7 +147,8 @@ function schedule() {
 
 self.onmessage = async ({ data }) => {
   try {
-    if (data.type === 'open') return await open(data.url);
+    if (data.type === 'module') return supplyModule(data.module);
+    if (data.type === 'open') return await open(data.url, data.parallel);
     if (data.type === 'audio') return await audio(data.index);
     if (data.type === 'seek') await seek(data);
     if (data.type === 'credit' && data.epoch === epoch) credit += data.count;

@@ -27,7 +27,9 @@ import {
 } from "lucide-vue-next";
 import {
   api,
+  ApiError,
   info,
+  markPlayback,
   library,
   update,
   notice,
@@ -162,7 +164,10 @@ function onScroll() {
   stuck.value = scrollY > 25;
   historyOpen.value = false;
 }
+let refreshSeq = 0;
 async function refreshHistory() {
+  const generation = ++refreshSeq;
+  const playback = openSeq;
   const ids = [
     ...new Set([
       ...log.value.slice(0, 8).map((x) => x.meta.id),
@@ -170,10 +175,25 @@ async function refreshHistory() {
     ]),
   ];
   for (const key of ids) {
-    if (!active) return;
+    // Yield to a click and stop speculative work on a rate limit.
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    if (
+      !active ||
+      generation !== refreshSeq ||
+      playback !== openSeq ||
+      document.hidden
+    )
+      return;
     try {
-      lookup.value[key] = await info(key);
-    } catch {
+      const result = await info(key);
+      if (!active || generation !== refreshSeq || playback !== openSeq) return;
+      lookup.value[key] = result;
+    } catch (e) {
+      if (
+        e instanceof ApiError &&
+        (e.retry || e.status === 429 || e.status === 403)
+      )
+        return;
       /* keep local history when offline */
     }
   }
@@ -186,21 +206,11 @@ async function load() {
   error.value = "";
   try {
     if (detail) {
-      const list = api<{ items: Episode[] }>(
-        "series/" + id + "/episodes",
-        "GET",
-        undefined,
-        signal,
-      );
-      const [one, two] = await Promise.allSettled([
-        api<Show>("series/" + id, "GET", undefined, signal),
-        list,
-      ]);
+      const current = await info(id, { refresh: true });
       if (signal.aborted) return;
-      if (one.status === "fulfilled") meta.value = one.value;
-      if (two.status === "fulfilled") episodes.value = two.value.items;
-      if (!meta.value || !episodes.value) throw Error("剧集目录加载失败");
-      lookup.value[id] = details.value!;
+      meta.value = current.meta;
+      episodes.value = current.episodes;
+      lookup.value[id] = current;
     } else if (!saved && !past) {
       const q = new URLSearchParams();
       for (const key of ["q", "status", "theme", "sort", "genre", "board"])
@@ -270,25 +280,30 @@ function go(item: Show) {
 }
 let openSeq = 0;
 async function watchItem(item: Show, episode?: Episode, reset = false) {
-  const intent = ++openSeq;
+  const intent = ++openSeq,
+    clicked = performance.now();
   try {
-    const d = lookup.value[item.id] || (await info(item.id));
+    const d = await info(item.id, { episode: episode?.id });
     if (!active || intent !== openSeq) return;
     lookup.value[item.id] = d;
     const r = resume(d.meta, d.episodes);
-    const target =
-      episode || (reset ? d.episodes.find((x) => x.index === 1) : r.target);
+    const target = episode
+      ? d.episodes.find((e) => e.id === episode.id)
+      : reset
+        ? d.episodes.find((x) => x.index === 1)
+        : r.target;
     if (!target?.available) {
       notice.value = "当前剧集不可用，请重新选集";
       go(item);
       return;
     }
+    markPlayback(item.id, target.id, clicked);
     void router.push({
       path: "/watch/" + item.id + "/" + target.id,
       query: reset || (!episode && r.restart) ? { start: "1" } : {},
     });
   } catch (e) {
-    notice.value = (e as Error).message;
+    if (active && intent === openSeq) notice.value = (e as Error).message;
   }
 }
 function historyClear() {
@@ -402,8 +417,10 @@ onBeforeUnmount(leave);
                   enter();
                 "
               >
-                {{ t }}</button
-              ><button @click="removeTerm(i)" aria-label="删除搜索词">
+                {{ t }}</button><button
+                @click="removeTerm(i)"
+                aria-label="删除搜索词"
+              >
                 <X :size="15" />
               </button>
             </div>
@@ -451,15 +468,12 @@ onBeforeUnmount(leave);
                 {{ featured.title }}
               </h1>
               <div class="facts">
-                <span v-if="featured.count">{{ text(featured) }}</span
-                ><span v-if="featured.tags.length">{{
-                  featured.tags.slice(0, 3).join(" · ")
-                }}</span
+                <span v-if="featured.count">{{ text(featured) }}</span><span
+                  v-if="featured.tags.length"
+                  >{{ featured.tags.slice(0, 3).join(" · ") }}</span
                 ><span v-if="episodes?.[0]?.duration"
                   >每集约
-                  {{
-                    Math.max(1, Math.round(episodes[0].duration / 60000))
-                  }}
+                  {{ Math.max(1, Math.round(episodes[0].duration / 60000)) }}
                   分钟</span
                 >
               </div>
@@ -604,8 +618,8 @@ onBeforeUnmount(leave);
                 /><i :style="{ width: (100 * r.pos) / r.length + '%' }"></i>
               </button>
               <div class="hist-text">
-                <button @click="go(r.meta)">{{ r.meta.title }}</button
-                ><span>第 {{ r.episode.index }} 集</span
+                <button @click="go(r.meta)">{{ r.meta.title }}</button><span
+                  >第 {{ r.episode.index }} 集</span
                 ><small
                   >已看 {{ clock(r.pos) }} / {{ clock(r.length) }}　·　{{
                     r.ended ? "已看完" : "剩余 " + clock(r.length - r.pos)

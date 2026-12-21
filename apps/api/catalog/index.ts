@@ -8,7 +8,14 @@ import type {
   Show,
   Episode,
 } from "../../../packages/contracts/index.ts";
-import { bad, Fault, hash, Memo, unavailable } from "../common.ts";
+import {
+  bad,
+  Fault,
+  hash,
+  Memo,
+  type MemoState,
+  unavailable,
+} from "../common.ts";
 export type Input = Record<string, string>;
 export type Media = {
   track: Track;
@@ -23,7 +30,12 @@ export type Media = {
 export interface Source {
   list(q: Input): Promise<Catalog>;
   detail(id: string): Promise<Details>;
-  resolve(id: string, ep: Episode, failedPair?: boolean): Promise<Media[]>;
+  resolve(
+    id: string,
+    ep: Episode,
+    failedPair?: boolean,
+    report?: (state: MemoState) => void,
+  ): Promise<Media[]>;
   canPrewarm?(): boolean;
   image(key: string): Promise<{ type: string; data: Buffer }>;
   invalidate?(id: string, media?: Media): void;
@@ -169,7 +181,7 @@ export function production(
       const state = guard.state();
       return !state.consecutive && !state.limitMs && !state.probing;
     },
-    resolve(id, ep, failedPair = false) {
+    resolve(id, ep, failedPair = false, report) {
       // A blank Single response ends that attempt. For later recoveries,
       // keep usable/in-flight Single models but pause new Single lookups.
       const singleKey = "single:" + ep.id;
@@ -181,86 +193,92 @@ export function production(
         (now >= singlePausedUntil ||
           (sources.entries.get(singleKey)?.end ?? 0) > now);
       const cacheKey = singleOnly ? singleKey : ep.id;
-      return sources.get(cacheKey, modelTtlMs, async () => {
-        const rows =
-          provider === "kid" && !singleOnly
-            ? await kidTracks(ep.id)
-            : await upstream
-                .fetch(ep.id, "best", { all: true, singleOnly })
-                .catch((e: any) => {
-                  const remaining = Math.max(
-                    0,
-                    guard.state().openUntil - Date.now(),
-                  );
-                  if (e.code === "PLAYBACK_CIRCUIT_OPEN")
-                    throw new Fault(
-                      503,
-                      "SOURCE_COOLDOWN",
-                      "片源暂不可用",
-                      e.retryAfterMs || remaining || 1000,
+      return sources.get(
+        cacheKey,
+        modelTtlMs,
+        async () => {
+          const rows =
+            provider === "kid" && !singleOnly
+              ? await kidTracks(ep.id)
+              : await upstream
+                  .fetch(ep.id, "best", { all: true, singleOnly })
+                  .catch((e: any) => {
+                    const remaining = Math.max(
+                      0,
+                      guard.state().openUntil - Date.now(),
                     );
-                  if (e.status === 429)
-                    throw new Fault(
-                      429,
-                      "SOURCE_LIMIT",
-                      "片源请求过多，请稍后重试",
-                      e.retryAfterMs || guard.state().limitMs || 60000,
-                    );
-                  if (
-                    [401, 403].includes(e.status) ||
-                    e.code === "BUSINESS_REJECTED"
-                  )
-                    throw new Fault(403, "SOURCE_DENIED", "该集目前无法访问");
-                  if (e.code === "PLAYBACK_EMPTY_RESPONSE") {
-                    if (singleOnly) singlePausedUntil = Date.now() + modelTtlMs;
-                    throw new Fault(
-                      502,
-                      "SOURCE_EMPTY",
-                      "片源没有返回可用数据",
-                      e.retryAfterMs || remaining || undefined,
-                    );
-                  }
-                  if (e.code === upstream.ERR_BVC2_ONLY)
-                    throw new Fault(415, "UNSUPPORTED", "片源暂不兼容");
-                  throw e;
-                });
-        if (!Array.isArray(rows))
-          throw new Fault(415, "UNSUPPORTED", "当前片源没有可用轨道");
-        return rows.map((r: any) => {
-          const codec: Track["codec"] = /^(h264|avc1?)$/i.test(r.codec)
-            ? "h264"
-            : "hevc";
-          const trackId = hash(
-            [codec, r.width, r.height, r.definition].join("-"),
-          ).slice(0, 16);
-          const key = singleOnly
-            ? hash(["single", trackId, r.resource || r.url].join(":"))
-            : r.resource || randomUUID();
-          const track = {
-            trackId,
-            codec,
-            audioCodec: r.audioCodec || null,
-            duration: ep.duration,
-            width: r.width,
-            height: r.height,
-            bytes: r.size || null,
-            resourceVersion: hash([id, ep.id, key, r.size].join("-")),
-            bitrate:
-              r.bitrate ||
-              (ep.duration && r.size
-                ? Math.round((8000 * r.size) / ep.duration)
-                : null),
-          };
-          return {
-            track,
-            ...(singleOnly && { recovery: "single" as const }),
-            url: r.url,
-            backupUrl: r.backupUrl,
-            encrypt: r.encrypt,
-            spadeA: r.spadeA,
-          };
-        });
-      });
+                    if (e.code === "PLAYBACK_CIRCUIT_OPEN")
+                      throw new Fault(
+                        503,
+                        "SOURCE_COOLDOWN",
+                        "片源暂不可用",
+                        e.retryAfterMs || remaining || 1000,
+                      );
+                    if (e.status === 429)
+                      throw new Fault(
+                        429,
+                        "SOURCE_LIMIT",
+                        "片源请求过多，请稍后重试",
+                        e.retryAfterMs || guard.state().limitMs || 60000,
+                      );
+                    if (
+                      [401, 403].includes(e.status) ||
+                      e.code === "BUSINESS_REJECTED"
+                    )
+                      throw new Fault(403, "SOURCE_DENIED", "该集目前无法访问");
+                    if (e.code === "PLAYBACK_EMPTY_RESPONSE") {
+                      if (singleOnly)
+                        singlePausedUntil = Date.now() + modelTtlMs;
+                      throw new Fault(
+                        502,
+                        "SOURCE_EMPTY",
+                        "片源没有返回可用数据",
+                        e.retryAfterMs || remaining || undefined,
+                      );
+                    }
+                    if (e.code === upstream.ERR_BVC2_ONLY)
+                      throw new Fault(415, "UNSUPPORTED", "片源暂不兼容");
+                    throw e;
+                  });
+          if (!Array.isArray(rows))
+            throw new Fault(415, "UNSUPPORTED", "当前片源没有可用轨道");
+          return rows.map((r: any) => {
+            const codec: Track["codec"] = /^(h264|avc1?)$/i.test(r.codec)
+              ? "h264"
+              : "hevc";
+            const trackId = hash(
+              [codec, r.width, r.height, r.definition].join("-"),
+            ).slice(0, 16);
+            const key = singleOnly
+              ? hash(["single", trackId, r.resource || r.url].join(":"))
+              : r.resource || randomUUID();
+            const track = {
+              trackId,
+              codec,
+              audioCodec: r.audioCodec || null,
+              duration: ep.duration,
+              width: r.width,
+              height: r.height,
+              bytes: r.size || null,
+              resourceVersion: hash([id, ep.id, key, r.size].join("-")),
+              bitrate:
+                r.bitrate ||
+                (ep.duration && r.size
+                  ? Math.round((8000 * r.size) / ep.duration)
+                  : null),
+            };
+            return {
+              track,
+              ...(singleOnly && { recovery: "single" as const }),
+              url: r.url,
+              backupUrl: r.backupUrl,
+              encrypt: r.encrypt,
+              spadeA: r.spadeA,
+            };
+          });
+        },
+        report,
+      );
     },
     invalidate(ep, media) {
       if (!media) {

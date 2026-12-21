@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Diagnostics } from "../apps/api/media/diagnostics.ts";
+import { Diagnostics, startupTimes } from "../apps/api/media/diagnostics.ts";
 test("five minute measurements isolate cached frames, route failures and completed jobs", () => {
   const d = new Diagnostics();
   for (const ms of [1, 5, 50, 40])
@@ -37,4 +37,39 @@ test("five minute measurements isolate cached frames, route failures and complet
   for (let i = 0; i < 5000; i++)
     d.observe({ event: "first-frame", ms: i }, 302000);
   assert.equal(d.snapshot(303000).cold.samples, 4096);
+});
+
+test("first frames preserve legacy counts and separate clicks, downloads and replacements", () => {
+  const d = new Diagnostics();
+  for (const disposition of ["new", "inflight", "disk", "resident"]) {
+    const sample = {
+      event: "first-frame",
+      cacheHit: ["disk", "resident"].includes(disposition),
+      disposition,
+      ms: 90,
+      clickMs: 117,
+    };
+    d.observe(sample);
+    d.observe({ ...sample, replacement: true });
+  }
+  const v = d.snapshot();
+  assert.equal(v.cold.samples, 2);
+  assert.equal(v.cached.samples, 2);
+  assert.equal(v.click.samples, 4);
+  for (const key of ["new", "inflight", "disk", "resident"] as const)
+    assert.equal(v[key].samples, 1);
+  assert.deepEqual(
+    startupTimes({
+      clickMs: 1,
+      beforeMs: -1,
+      url: "private",
+      headers: "private",
+      indexMs: 600001,
+      audioMs: NaN,
+      decoderMs: 15.3,
+      rangeMs: "0",
+      workerMs: 0,
+    }),
+    { clickMs: 1, workerMs: 0 },
+  );
 });

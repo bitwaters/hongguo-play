@@ -30,19 +30,39 @@ export function issue(error: unknown) {
     return new Fault(415, "UNSUPPORTED", "无兼容视频轨道");
   return new Fault(502, "SOURCE_ERROR", "暂时无法加载内容，请稍后再试");
 }
+export type MemoState = "fresh" | "expired" | "pending" | "hit";
 export class Memo<T> {
-  entries = new Map<string, { end: number; value: Promise<T> }>();
-  get(key: string, ttl: number, fn: () => Promise<T>) {
+  entries = new Map<
+    string,
+    { end: number; value: Promise<T>; pending: boolean }
+  >();
+  get(
+    key: string,
+    ttl: number,
+    fn: () => Promise<T>,
+    report?: (state: MemoState) => void,
+  ) {
     const now = Date.now(),
       hit = this.entries.get(key);
-    if (hit && hit.end > now) return hit.value;
+    if (hit && hit.end > now) {
+      report?.(hit.pending ? "pending" : "hit");
+      return hit.value;
+    }
+    report?.(hit ? "expired" : "fresh");
     if (this.entries.size >= 500)
       this.entries.delete(this.entries.keys().next().value!);
-    const value = fn().catch((e) => {
-      if (this.entries.get(key)?.value === value) this.entries.delete(key);
-      throw e;
-    });
-    this.entries.set(key, { end: now + ttl, value });
+    const value = fn().then(
+      (data) => {
+        const current = this.entries.get(key);
+        if (current?.value === value) current.pending = false;
+        return data;
+      },
+      (e) => {
+        if (this.entries.get(key)?.value === value) this.entries.delete(key);
+        throw e;
+      },
+    );
+    this.entries.set(key, { end: now + ttl, value, pending: true });
     return value;
   }
 }

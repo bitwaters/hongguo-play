@@ -194,7 +194,7 @@ test("a repeated URL cannot revive an expired file or mix two versions", async (
   await assert.rejects(() => store.attach("s", "e", m), {
     code: "SOURCE_COOLDOWN",
   });
-  assert.deepEqual(store.cached("s", "e"), []);
+  assert.deepEqual(await store.cached("s", "e"), []);
 });
 
 test("a pending Range request gets the source fault and delay before the session closes", async (t) => {

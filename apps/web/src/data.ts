@@ -43,20 +43,60 @@ export async function api<T>(
     );
   return body;
 }
+// Only reuse a recent, complete directory. The API revalidates availability
+// and resolves the media version on every playback, including cache hits.
 const pending = new Map<string, Promise<Details>>();
-export function info(id: string) {
+const recent = new Map<string, { at: number; data: Details }>();
+export function info(
+  id: string,
+  { refresh, episode }: { refresh?: boolean; episode?: string } = {},
+) {
+  const hit = recent.get(id);
+  if (
+    !refresh &&
+    hit &&
+    performance.now() - hit.at < 30000 &&
+    (!episode || hit.data.episodes.some((e) => e.id === episode && e.available))
+  )
+    return Promise.resolve(hit.data);
+  recent.delete(id);
   let value = pending.get(id);
   if (!value) {
     value = Promise.all([
       api<Show>("series/" + id),
       api<{ items: Episode[] }>("series/" + id + "/episodes"),
     ])
-      .then(([meta, ep]) => ({ meta, episodes: ep.items }))
+      .then(([meta, ep]) => {
+        if (meta.id !== id || !Array.isArray(ep.items))
+          throw Error("剧集目录加载失败");
+        const data = { meta, episodes: ep.items };
+        if (recent.size >= 16) recent.delete(recent.keys().next().value!);
+        recent.set(id, { at: performance.now(), data });
+        return data;
+      })
       .finally(() => pending.delete(id));
     pending.set(id, value);
   }
   return value;
 }
+let navigation: { show: string; episode: string; at: number } | undefined;
+export function markPlayback(
+  show: string,
+  episode: string,
+  at = performance.now(),
+) {
+  navigation = { show, episode, at };
+}
+export function takePlayback(show: string, episode: string) {
+  const n = navigation;
+  navigation = undefined;
+  return n?.show === show &&
+    n.episode === episode &&
+    performance.now() - n.at < 60000
+    ? n.at
+    : undefined;
+}
+
 export type Progress = {
   episode: Episode;
   pos: number;

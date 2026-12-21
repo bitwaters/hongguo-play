@@ -2,9 +2,16 @@
 
 面向桌面浏览器的短剧播放器。后端负责目录、播放会话、媒体读取和缓存。浏览器优先原生播放，缺少可用的 HEVC 原生解码能力时使用 hevc.js。服务端无需安装 FFmpeg。观看进度、收藏和搜索历史保存在当前浏览器的 IndexedDB。
 
-**V2.4 支持主站直取及香港、上海双回源。** 默认不限播放、缓存填充和回源并发，按近期失败、首块时间、实际下载数及吞吐选路。请参阅[简化验收](docs/release-v2.md)和[回源部署、监测及告警](docs/media-nodes.md)。参见[开源项目对照、上游诊断与可选媒体出口](docs/upstream.md)。默认模式仅监听服务器回环地址，不提供用户认证。不要把该端口直接暴露到公网。
+**V2.5 支持主站直取及香港、上海双回源。** 默认不限播放、缓存填充和回源并发，按近期失败、首块时间、实际下载数及吞吐选路。请参阅[简化验收](docs/release-v2.md)和[回源部署、监测及告警](docs/media-nodes.md)。参见[开源项目对照、上游诊断与可选媒体出口](docs/upstream.md)。默认模式仅监听服务器回环地址，不提供用户认证。不要把该端口直接暴露到公网。
 
-## V2.4 稳定性更新
+## V2.5 首帧与稳定性更新
+
+- 详情、首页、历史和播放器在当前页面内共享最多 16 部剧、30 秒内的目录。打开详情或发现选集缺失、不可用时重新请求。建立播放会话仍由服务端核对可用性与媒体版本。
+- 仅在选择软解后并行准备 Worker 和 WASM，每个页面复用已编译模块，每个 Worker 持有独立实例。需要回退时可用 `HG_SERIAL_DECODER=1 npm run build` 或 Docker 构建参数 `--build-arg HG_SERIAL_DECODER=1` 重新构建。
+- 临时缓存读取失败返回可重试的 503 并保留文件。上游不可用时合并同时发生的旁路索引扫描，分批让出事件循环。命中具体文件仍需验证。上游无等待提示的 503 重试沿用原出口与首块期限。
+- [回源监测](docs/media-nodes.md)分别记录点击至出画、播放器首帧、同集共享下载和缓存命中。两个调度实验开关默认关闭。
+
+## 既有稳定性保护
 
 - 正在下行的回源连接不会因上行空闲而中断。异常目录跳转只让本次请求失败。播放器创建会话时等待 8 秒后显示手动重试，15 秒后取消该请求，沿用两次额外尝试的预算。
 - 三节点下若主备主机不同，初次请求在响应头前遇到连接重置或连接被拒，优先尝试备选地址。备选也在响应头前出现同类错误时，最后一次机会留给按策略重新取源或下一集预热补偿。普通超时继续按线路调度。详见[回源与发布](docs/media-nodes.md)。
@@ -19,7 +26,7 @@
 git clone --branch main --single-branch https://github.com/bitwaters/hongguo-play.git
 cd hongguo-play
 git rev-parse HEAD
-export VERSION="2.4.0-$(git rev-parse --short=7 HEAD)"
+export VERSION="2.5.0-$(git rev-parse --short=7 HEAD)"
 umask 077
 test -e .env || cp .env.example .env
 docker compose config --quiet
@@ -49,7 +56,7 @@ ssh -N -L 13100:127.0.0.1:3100 user@server
 
 ~~~bash
 export PUBLIC_IP=192.0.2.10
-export VERSION="2.4.0-$(git rev-parse --short=7 HEAD)"
+export VERSION="2.5.0-$(git rev-parse --short=7 HEAD)"
 docker compose -f compose.yaml -f compose.public.yaml config --quiet
 docker compose -f compose.yaml -f compose.public.yaml up -d --build --wait
 curl -fsSI "http://${PUBLIC_IP}:3100/"
@@ -59,7 +66,7 @@ curl -fsSI "http://${PUBLIC_IP}:3100/"
 
 如需直接为公网 IP 签发 HTTPS 证书，确认外部可以连通 TCP 443 后，给上面的两条 Compose 命令追加第三份配置文件（放在子命令前）`-f compose.public-tls.yaml`。Caddy 通过 TCP 443 向 Let's Encrypt 申请并自动续签短期 IP 证书。保留 `certificates` 卷，保持 443 可达，首次签发后用 `curl -fsSI "https://${PUBLIC_IP}/"` 和浏览器验证证书及播放。两种协议的会话和浏览器存储相互隔离。
 
-V2.4 公网配置默认使用 `PUBLIC_PLAY_LIMIT=0` 和 `DOWNLOAD_LIMIT=0`，播放和下载均不限名额。旧环境中的正整数仍然生效。更新时核对最终 Compose 配置。三节点部署另见[回源和监测说明](docs/media-nodes.md)。仅修改 Caddyfile 时要重建 `public` 容器以重新载入配置。
+V2.5 公网配置默认使用 `PUBLIC_PLAY_LIMIT=0` 和 `DOWNLOAD_LIMIT=0`，播放和下载均不限名额。旧环境中的正整数仍然生效。更新时核对最终 Compose 配置。三节点部署另见[回源和监测说明](docs/media-nodes.md)。仅修改 Caddyfile 时要重建 `public` 容器以重新载入配置。
 
 公网模式下 `FAILED_SESSION_MS` 默认为 90000 毫秒，给等待 60 秒后重试的浏览器留出网络延迟余量。失败时立即释放播放名额和媒体引用，仅保留失败会话记录供原访客重试。正常关闭和过期会话仍保留 60 秒。
 
@@ -89,7 +96,7 @@ V2.4 公网配置默认使用 `PUBLIC_PLAY_LIMIT=0` 和 `DOWNLOAD_LIMIT=0`，播
 
 | 变量 | 值 | 用途 |
 | --- | --- | --- |
-| `VERSION` | `2.4.0` | 镜像标签，不含 Git 标签前缀 v。未设置时 Compose 回落到 2.4.0 |
+| `VERSION` | `2.5.0` | 镜像标签，不含 Git 标签前缀 v。未设置时 Compose 回落到 2.5.0 |
 | `PORT` | 3100 | 仅映射到 127.0.0.1。修改后相应调整访问地址与 SSH 转发 |
 | `PLAYBACK_SOURCE` | kid | 播放信息适配器。旧版兼容选项为 rc11 |
 | `PLAYBACK_RECOVERY` | refresh | 主备连接故障后按原通道重新取源。可选 single 仅在 kid 的符合条件的重试中使用单集接口。单集接口返回空数据后暂停新调用 5 分钟，后续恢复使用原接口 |
@@ -111,7 +118,7 @@ test "$(git branch --show-current)" = main
 test -z "$(git status --porcelain)"
 git pull --ff-only origin main
 test "$(git rev-parse HEAD)" = "${EXPECTED_COMMIT:?请先设置已验证的完整提交号}"
-export VERSION="2.4.0-$(git rev-parse --short=7 HEAD)"
+export VERSION="2.5.0-$(git rev-parse --short=7 HEAD)"
 docker compose config --quiet
 docker compose build app
 docker compose up -d --no-build --wait --wait-timeout 120

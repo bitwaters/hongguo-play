@@ -1,6 +1,41 @@
 // Only aggregate timings and outcomes. Don't retain IDs, hosts or URLs.
+// These values are browser-relative offsets, not additive durations.
+// Ignore malformed extensions from older or untrusted clients.
+const stages = [
+  "clickMs",
+  "beforeMs",
+  "requestMs",
+  "sessionMs",
+  "workerMs",
+  "rangeMs",
+  "indexMs",
+  "decoderMs",
+  "audioMs",
+] as const;
+export function startupTimes(value: Record<string, unknown>) {
+  const accepted: Partial<Record<(typeof stages)[number], number>> = {};
+  for (const name of stages) {
+    const v = value[name];
+    if (
+      typeof v === "number" &&
+      Number.isSafeInteger(v) &&
+      v >= 0 &&
+      v <= 600000
+    )
+      accepted[name] = v;
+  }
+  return accepted;
+}
+const dispositions = ["new", "inflight", "disk", "resident"] as const;
 type Kind = "cold" | "cached" | "hk" | "sh" | "sv" | "source";
-type Sample = { at: number; kind: Kind; ms: number; failed: boolean };
+type Sample = {
+  disposition?: string;
+  clickMs?: number;
+  at: number;
+  kind: Kind;
+  ms: number;
+  failed: boolean;
+};
 
 export class Diagnostics {
   private events: Sample[] = [];
@@ -20,8 +55,13 @@ export class Diagnostics {
     let kind: Kind;
     let failed = false;
     let ms = Number(v.ms);
-    if (v.event === "first-frame") kind = v.cacheHit ? "cached" : "cold";
-    else if (
+    let disposition, clickMs;
+    if (v.event === "first-frame") {
+      if (v.replacement === true) return;
+      kind = v.cacheHit ? "cached" : "cold";
+      disposition = dispositions.find((x) => x === v.disposition);
+      clickMs = startupTimes(v).clickMs;
+    } else if (
       v.event === "source" &&
       (v.result === "complete" || v.result === "failed")
     ) {
@@ -39,17 +79,28 @@ export class Diagnostics {
     } else return;
     if (!failed && (!Number.isFinite(ms) || ms < 0)) return;
     this.prune(now);
-    this.events.push({ at: now, kind, failed, ms: failed ? 0 : ms });
+    this.events.push({
+      at: now,
+      kind,
+      failed,
+      disposition,
+      clickMs,
+      ms: failed ? 0 : ms,
+    });
     if (this.events.length - this.earliest > 4096) this.earliest++;
   }
   snapshot(now = Date.now()) {
     this.prune(now);
     const active = this.events.slice(this.earliest);
-    const stats = (kind: Kind) => {
-      const items = active.filter((x) => x.kind === kind);
+    const stats = (kind: Kind | (typeof dispositions)[number] | "click") => {
+      const items = active.filter((x) =>
+        kind === "click"
+          ? x.clickMs !== undefined
+          : x.kind === kind || x.disposition === kind,
+      );
       const ms = items
         .filter((x) => !x.failed)
-        .map((x) => x.ms)
+        .map((x) => (kind === "click" ? x.clickMs! : x.ms))
         .sort((a, b) => a - b);
       const quantile = (p: number) => ms[Math.ceil(ms.length * p) - 1] ?? null;
       return {
@@ -60,6 +111,11 @@ export class Diagnostics {
       };
     };
     return {
+      click: stats("click"),
+      new: stats("new"),
+      inflight: stats("inflight"),
+      disk: stats("disk"),
+      resident: stats("resident"),
       cold: stats("cold"),
       cached: stats("cached"),
       source: stats("source"),

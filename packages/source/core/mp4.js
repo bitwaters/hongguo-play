@@ -572,8 +572,9 @@ function hU64(h, p) {
 
 /** 基于 fd 的盒头读取器；实例本身可当作 (off,len)=>Buffer|null 函数使用。 */
 class FileHeadReader {
-  constructor(fd) {
+  constructor(fd, { strictIO = false } = {}) {
     this.fd = fd;
+    this.strictIO = strictIO;
     const self = this;
     const fn = (off, len) => self.head(off, len);
     fn.head = fn;
@@ -589,6 +590,8 @@ class FileHeadReader {
       readFullySync(this.fd, b, 0, len, off);
       return b;
     } catch (e) {
+      // Cache validation must not interpret a failed read as a corrupt file.
+      if (this.strictIO) throw e;
       return null;
     }
   }

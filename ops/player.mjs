@@ -19,7 +19,11 @@ await build({
   ),
   bundle: true,
   // The upstream decoder also ships an inactive Node.js entry path.
-  define: { process: "undefined", exports: "undefined" },
+  define: {
+    process: "undefined",
+    exports: "undefined",
+    __PARALLEL_DECODER__: JSON.stringify(process.env.HG_SERIAL_DECODER !== "1"),
+  },
   external: ["node:fs"],
   target: "es2022",
   format: "esm",

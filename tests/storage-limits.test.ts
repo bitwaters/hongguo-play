@@ -448,3 +448,59 @@ test("cache disposition is per viewer, verified once and retained on a failed ti
   });
   assert.equal(fs.existsSync(d.job.dest), false);
 });
+
+test("I/O errors reading cache headers or checksum never evict the file or trigger another download", async (t) => {
+  const fs = (await import("node:fs")).default;
+  const root = mkdtempSync(join(tmpdir(), "hg-cache-io-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = new Store(root, async () => response());
+  const a = await store.attach("s", "e", video);
+  await drain(store);
+  store.detach(a.job);
+  const names = fs.readdirSync(store.root);
+  assert.equal(names.length, 2);
+  const badRead = () => {
+    throw Object.assign(Error("temporary"), { code: "EIO" });
+  };
+  for (const which of [
+    "statSync",
+    "readSync",
+    "fstatSync",
+    "createReadStream",
+  ] as const) {
+    if (which === "fstatSync") {
+      const actual = fs.fstatSync;
+      let calls = 0;
+      const stat = t.mock.method(fs, "fstatSync", (fd: number) =>
+        ++calls === 2 ? badRead() : actual(fd),
+      );
+      await assert.rejects(store.attach("s", "e", video), { code: "CACHE_IO" });
+      stat.mock.restore();
+    } else {
+      const fault = t.mock.method(fs, which, badRead, { times: 1 });
+      await Promise.all(
+        [1, 2].map(() =>
+          assert.rejects(store.attach("s", "e", video), { code: "CACHE_IO" }),
+        ),
+      );
+      fault.mock.restore();
+    }
+    assert.deepEqual(fs.readdirSync(store.root), names);
+    const ok = await store.attach("s", "e", video);
+    assert.equal(ok.disposition, "disk");
+    store.detach(ok.job);
+  }
+  assert.equal(store.counters.started, 1);
+  const [hit, other] = await Promise.all([
+    store.cached("s", "e"),
+    store.cached("s", "e2"),
+  ]);
+  assert.equal(hit.length, 1);
+  assert.equal(other.length, 0);
+  const filename = a.job.dest;
+  fs.writeFileSync(filename, Buffer.from("000000016d6f6f76", "hex"));
+  await assert.rejects(store.attach("s", "e", { ...video, cachedOnly: true }), {
+    code: "SOURCE_COOLDOWN",
+  });
+  assert.deepEqual(fs.readdirSync(store.root), []);
+});
