@@ -7,7 +7,7 @@ services:
     volumes:
       - ${ACCESS_DIR:-./.data/access}/bridge:/run/bridge:ro
   gateway:
-    image: hongguo-desktop:${VERSION:-2.6.0}
+    image: hongguo-desktop:${VERSION:-2.7.0}
     depends_on:
       app:
         condition: service_healthy

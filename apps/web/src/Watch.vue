@@ -44,6 +44,8 @@ import {
   clock,
 } from "./data";
 import { engine } from "./playback";
+import { useSeasons } from "./discovery";
+import type { Season } from "../../../packages/contracts/index.ts";
 import Episodes from "./Episodes.vue";
 const route = useRoute(),
   router = useRouter();
@@ -67,7 +69,7 @@ let opened = false,
   timer = 0,
   hide = 0,
   observer: ResizeObserver;
-const p = engine(v, canvas, (e) => choose(e, true));
+const p = engine(v, canvas, (e) => choose(e, true), queueSeason);
 const {
   active,
   mode,
@@ -95,7 +97,119 @@ const showTitle = computed(() => details.value?.meta.title || "正在加载");
 const amount = (n: number) =>
   Math.min(100, (100 * n) / (duration.value || 1)) + "%";
 const paths = computed(() => details.value?.meta.id || "");
+const {
+  group,
+  loading: checkingSeasons,
+  error: failedSeasons,
+  refresh: retrySeasons,
+} = useSeasons(computed(() => details.value?.meta));
+const preview = shallowRef<Details>(),
+  requested = ref(""),
+  previewError = ref(""),
+  pendingNext = shallowRef<Season>(),
+  countdown = ref(0);
+const listing = computed(() => preview.value || details.value);
+let previewSeq = 0,
+  advanceSeq = 0,
+  countdownTimer = 0;
+function cancelNext() {
+  advanceSeq++;
+  pendingNext.value = undefined;
+  clearInterval(countdownTimer);
+}
+function resetPreview() {
+  previewSeq++;
+  preview.value = undefined;
+  requested.value = "";
+  previewError.value = "";
+}
+async function selectSeason(id: string) {
+  cancelNext();
+  resetPreview();
+  if (id === paths.value || !group.value.some((x) => x.id === id)) return;
+  const generation = previewSeq;
+  requested.value = id;
+  try {
+    const data = await info(id);
+    if (generation === previewSeq) preview.value = data;
+  } catch {
+    if (generation === previewSeq) previewError.value = "选季失败，请重试";
+  } finally {
+    if (generation === previewSeq) requested.value = "";
+  }
+}
+function pick(ep: Episode) {
+  if (!ep.available) return;
+  const other = preview.value;
+  if (!other) {
+    choose(ep);
+    return;
+  }
+  if (!sideMode.value) closeDrawer();
+  markPlayback(other.meta.id, ep.id);
+  autoTo = "";
+  void router.replace("/watch/" + other.meta.id + "/" + ep.id);
+}
+function queueSeason() {
+  const now = details.value;
+  const current = group.value.find((s) => s.id === paths.value);
+  if (
+    !opened ||
+    !now ||
+    !settings.value.auto ||
+    document.hidden ||
+    preview.value ||
+    requested.value ||
+    !current?.trusted ||
+    now.meta.status !== "完结" ||
+    active.value?.index !== now.meta.count ||
+    now.episodes.at(-1)?.id !== active.value?.id
+  )
+    return;
+  const target = group.value.find(
+    (s) => s.trusted && s.season === current.season + 1,
+  );
+  if (!target) return;
+  cancelNext();
+  const generation = advanceSeq;
+  pendingNext.value = target;
+  countdown.value = 5;
+  countdownTimer = window.setInterval(async () => {
+    if (!v.value?.ended || !settings.value.auto || document.hidden || !opened) {
+      cancelNext();
+      return;
+    }
+    if (--countdown.value > 0) return;
+    clearInterval(countdownTimer);
+    try {
+      const data = await info(target.id);
+      if (
+        generation !== advanceSeq ||
+        !opened ||
+        !v.value?.ended ||
+        document.hidden ||
+        !settings.value.auto
+      )
+        return;
+      const first = data.episodes.find((ep) => ep.index === 1 && ep.available);
+      if (!first || data.meta.title !== target.title) {
+        message("下一季暂不可用");
+        return;
+      }
+      autoTo = first.id;
+      void router.replace("/watch/" + target.id + "/" + first.id);
+    } catch {
+      if (generation === advanceSeq) message("下一季加载失败，请手动选季");
+    } finally {
+      if (generation === advanceSeq) cancelNext();
+    }
+  }, 1000);
+}
+watch(playing, (value) => {
+  if (value) cancelNext();
+});
 function choose(ep?: Episode, automatic = false) {
+  cancelNext();
   if (!ep?.available || !details.value) return;
   if (!sideMode.value) closeDrawer();
   if (ep.id === active.value?.id) {
@@ -113,6 +227,8 @@ function message(t: string) {
 }
 async function load() {
   if (!opened || !route.path.startsWith("/watch/")) return;
+  cancelNext();
+  resetPreview();
   const id = String(route.params.show),
     epId = String(route.params.episode),
     n = ++seq;
@@ -240,6 +356,8 @@ function visibility() {
   }
 }
 function pagehide() {
+  cancelNext();
+  resetPreview();
   p.stop();
 }
 function pageshow(e: PageTransitionEvent) {
@@ -261,6 +379,8 @@ onActivated(() => {
   activity();
 });
 function leave() {
+  cancelNext();
+  resetPreview();
   opened = false;
   seq++;
   p.stop();
@@ -280,7 +400,10 @@ onBeforeUnmount(leave);
 watch(sideMode, () => (drawer.value = false));
 watch(
   () => settings.value.auto,
-  () => void p.prefetch(),
+  (enabled) => {
+    if (!enabled) cancelNext();
+    void p.prefetch();
+  },
 );
 </script>
 <template>
@@ -310,6 +433,12 @@ watch(
             :size="18"
           />{{ shown && sideMode ? "收起选集" : "选集" }}
         </button>
+      </div>
+      <div v-if="pendingNext" class="next-season" role="status">
+        <span
+          >{{ countdown ? countdown + " 秒后播放" : "正在加载" }} · 第
+          {{ pendingNext.season }} 季 第 1 集</span
+        ><button @click="cancelNext">取消</button>
       </div>
       <div v-if="err || failure" class="feedback" role="alert">
         <p>{{ err || failure }}</p>
@@ -484,14 +613,18 @@ watch(
     >
       <div class="side-title">
         <h2>选集</h2>
-        <small v-if="details?.meta.count"
-          >{{ details.meta.status === "完结" ? "全" : "更新至" }}
-          {{ details.meta.count }} 集</small
+        <small v-if="listing?.meta.count"
+          >{{ listing.meta.status === "完结" ? "全" : "更新至" }}
+          {{ listing.meta.count }} 集</small
         ><button aria-label="关闭选集" @click="panelToggle"><X /></button>
       </div>
       <template v-if="details"
         ><div class="now">
-          <b><AudioLines :size="18" /> 正在播放第 {{ active?.index }} 集</b>
+          <b
+            ><AudioLines :size="18" /> 正在播放{{
+              details.meta.season ? "第 " + details.meta.season + " 季 " : ""
+            }}第 {{ active?.index }} 集</b
+          >
           <button @click="saveShow(details.meta)">
             <Heart
               :size="17"
@@ -499,11 +632,37 @@ watch(
             />{{ library.saved[paths] ? "已收藏" : "收藏" }}
           </button>
         </div>
+        <select
+          v-if="group.length"
+          class="season-picker"
+          aria-label="选择季度"
+          :value="requested || listing?.meta.id"
+          @change="selectSeason(($event.target as HTMLSelectElement).value)"
+        >
+          <option v-for="s in group" :key="s.id" :value="s.id">
+            第 {{ s.season }} 季 {{ s.count ? "· " + s.count + " 集" : ""
+            }}{{ s.id === paths ? " · 当前播放" : "" }}
+          </option>
+        </select>
+        <button
+          v-if="failedSeasons"
+          class="season-status"
+          @click="retrySeasons"
+        >
+          重新查找其他季
+        </button>
+        <small v-if="checkingSeasons && details.meta.season"
+          >正在查找其他季…</small
+        >
+        <small v-if="previewError">{{ previewError }}</small>
+        <p v-if="requested" class="season-status">正在加载选集…</p>
         <Episodes
-          :data="details"
-          :current="active?.id"
+          v-else-if="listing"
+          :key="listing.meta.id"
+          :data="listing"
+          :current="preview ? undefined : active?.id"
           side
-          @choose="choose($event)"
+          @choose="pick($event)"
         />
         <div class="side-bottom">
           <RouterLink :to="'/series/' + paths"

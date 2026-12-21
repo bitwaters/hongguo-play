@@ -1,4 +1,28 @@
+export const genres = {
+  short_play: "真人剧",
+  comic_series: "漫剧",
+  ai_series: "AI 短剧",
+} as const;
+export type Genre = keyof typeof genres;
+export type Season = {
+  id: string;
+  title: string;
+  season: number;
+  count: number | null;
+  trusted: boolean;
+};
+export type Home = {
+  updating?: boolean;
+  day: number;
+  slot: number;
+  slides: Show[];
+  batches: Show[][];
+  rows: { title: string; to: string; items: Show[] }[];
+};
 export type Show = {
+  genre?: Genre;
+  season?: number;
+  family?: string;
   id: string;
   title: string;
   cover: string;
@@ -19,7 +43,12 @@ export type Episode = {
 };
 export type Details = { meta: Show; episodes: Episode[] };
 export type Filters = { theme: string[]; status: string[]; sort: string[] };
-export type Catalog = { items: Show[]; next: number | null; filters: Filters };
+export type Catalog = {
+  offsets?: string;
+  items: Show[];
+  next: number | null;
+  filters: Filters;
+};
 export type Track = {
   trackId: string;
   codec: "hevc" | "h264";

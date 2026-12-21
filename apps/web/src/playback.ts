@@ -71,6 +71,7 @@ export function engine(
   video: Ref<HTMLVideoElement | undefined>,
   canvas: Ref<HTMLCanvasElement | undefined>,
   next: (e: Episode) => void,
+  seasonEnd?: () => void,
 ) {
   const status = ref("正在准备本集"),
     failure = ref(""),
@@ -509,6 +510,7 @@ export function engine(
       const ep = adjacent(1);
       if (ep && settings.value.auto) next(ep);
       else {
+        if (!ep && settings.value.auto) seasonEnd?.();
         status.value = "";
         unWarm();
       }

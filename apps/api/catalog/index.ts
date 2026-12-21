@@ -1,3 +1,5 @@
+import { seriesFields, seasonLookup } from "./discovery.ts";
+import type { Genre, Season } from "../../../packages/contracts/index.ts";
 import { kidTracks } from "./kid.ts";
 import { createRequire } from "node:module";
 import { randomUUID } from "node:crypto";
@@ -29,6 +31,8 @@ export type Media = {
 };
 export interface Source {
   list(q: Input): Promise<Catalog>;
+  seasons?(id: string): Promise<Season[]>;
+  keepCovers?(items: Show[]): void;
   detail(id: string): Promise<Details>;
   resolve(
     id: string,
@@ -77,6 +81,19 @@ export function production(
   let singlePausedUntil = 0;
   const covers = new Map<string, string>(),
     pictures = new Memo<{ type: string; data: Buffer }>();
+  const homeCovers = new Map<string, string>();
+  function keepCovers(items: Show[]) {
+    for (const item of items)
+      for (const src of [item.hero, item.cover]) {
+        const key = src.slice("/api/v1/images/".length),
+          url = covers.get(key);
+        if (!url) continue;
+        homeCovers.delete(key);
+        if (homeCovers.size >= 800)
+          homeCovers.delete(homeCovers.keys().next().value!);
+        homeCovers.set(key, url);
+      }
+  }
   function cover(raw: unknown) {
     if (typeof raw !== "string" || !URL.canParse(raw)) return "";
     const url = new URL(raw);
@@ -98,7 +115,19 @@ export function production(
   }
   const text = (v: unknown) =>
     typeof v === "string" ? v.replace(/<[^>]*>/g, "").trim() : "";
-  function show(v: any): Show {
+  const registry = new Map<string, { genre?: Genre; producer: string }>();
+  function remember(v: any, channel?: Genre) {
+    const key = String(v.series_id),
+      prev = registry.get(key);
+    const meta = {
+      genre: channel || prev?.genre,
+      producer: text(v.copyright) || prev?.producer || "",
+    };
+    if (registry.size >= 8000) registry.delete(registry.keys().next().value!);
+    registry.set(key, meta);
+    return meta;
+  }
+  function show(v: any, channel?: Genre): Show {
     const tags = [v.tags, v.category]
       .flat(2)
       .flatMap((t) => text(t?.name || t).split(/\s*[、/|,，]\s*/))
@@ -106,6 +135,8 @@ export function production(
     return {
       id: String(v.series_id),
       title: text(v.title),
+      genre: remember(v, channel).genre,
+      ...seriesFields(text(v.title)),
       intro: text(v.abstract),
       count: Number(v.episode_cnt) || null,
       plays: Number(v.play_cnt) || 0,
@@ -119,8 +150,34 @@ export function production(
       hero: cover(v.horiz_cover),
     };
   }
+  const related = seasonLookup(async (word) => {
+    let result = await client.searchPage(word, 20, 0);
+    if (
+      result.hasMore &&
+      result.items.filter((v: any) => !!seriesFields(text(v.title)).season)
+        .length >= 19
+    )
+      result = await client.searchPage(word, 40, 0);
+    return result.items.map((v: any) => ({
+      id: String(v.series_id),
+      title: text(v.title),
+      count: Number(v.episode_cnt) || null,
+      ...remember(v),
+    }));
+  });
   return {
-    list(q) {
+    keepCovers,
+    async seasons(id) {
+      const { meta } = await this.detail(id);
+      return related({
+        id,
+        title: meta.title,
+        count: meta.count,
+        producer: registry.get(id)?.producer || "",
+        genre: meta.genre,
+      });
+    },
+    async list(q) {
       const skip = Number(q.cursor || 0),
         limit = Number(q.limit || 21);
       if (
@@ -134,38 +191,103 @@ export function production(
       )
         throw bad();
       const genre = q.genre || "short_play";
+      if (q.offsets && genre !== "all") throw bad();
+      if (genre === "all" && !q.q && !q.board) {
+        // Each channel advances by its own consumed count.
+        const raw =
+          q.offsets ||
+          [0, 1, 2].map((i) => Math.floor((skip + 2 - i) / 3)).join(",");
+        if (!/^(?:-1|[0-9]{1,4})(?:,(?:-1|[0-9]{1,4})){2}$/.test(raw))
+          throw bad();
+        const cursors = raw.split(",").map(Number);
+        if (
+          cursors.length !== 3 ||
+          cursors.some((c) => !Number.isInteger(c) || c < -1 || c > 1000)
+        )
+          throw bad();
+        const channels = Object.keys(client.GENRES);
+        const total = cursors.filter((c) => c >= 0).length;
+        if (!total) throw bad();
+        let remaining = limit,
+          active = total;
+        const pages = await Promise.all(
+          channels.map(async (g, i) => {
+            if (cursors[i] < 0) return [];
+            const n = Math.ceil(remaining / active--);
+            if (n < 1) return [];
+            remaining -= n;
+            const result = await this.list({
+              genre: g,
+              limit: String(n),
+              cursor: String(cursors[i]),
+              theme: q.theme || "",
+              sort: q.sort || "",
+              status: q.status || "",
+            });
+            cursors[i] = result.next ?? -1;
+            return result.items;
+          }),
+        );
+        const items: Show[] = [];
+        for (let i = 0; i < Math.max(...pages.map((a) => a.length)); i++)
+          for (const rows of pages) if (rows[i]) items.push(rows[i]);
+        return {
+          items,
+          filters,
+          next:
+            items.length &&
+            skip + items.length <= 1000 &&
+            cursors.some((c) => c >= 0)
+              ? skip + items.length
+              : null,
+          offsets: cursors.join(","),
+        };
+      }
       if (
         !Object.hasOwn(client.GENRES, genre) ||
         (q.board && !Object.hasOwn(client.RANK_BOARDS, q.board))
       )
         throw bad();
-      return listings.get(JSON.stringify(q), 120000, async () => {
-        const pg = q.q
-          ? await client.searchPage(q.q.trim(), limit, skip)
-          : q.board
-            ? await client.rankPage(q.board, limit, skip)
-            : await client.browsePage(
-                genre,
-                {
-                  sort: q.sort || "最高热度",
-                  theme: q.theme || "",
-                  status: q.status || "",
-                  limit,
-                },
-                [],
-                skip,
-              );
-        return {
-          items: pg.items.map(show),
-          next: pg.hasMore && pg.nextSkip > skip ? pg.nextSkip : null,
-          filters:
-            q.board || q.q ? { theme: [], sort: [], status: [] } : filters,
-        };
-      });
+      const board =
+        q.board && (!q.genre || genre === "comic_series") ? q.board : "";
+      const channel = q.q
+        ? undefined
+        : board
+          ? "comic_series"
+          : (genre as Genre);
+      return listings.get(
+        JSON.stringify(q),
+        q.ranking === "1" || board ? 1800000 : 120000,
+        async () => {
+          const pg = q.q
+            ? await client.searchPage(q.q.trim(), limit, skip)
+            : board
+              ? await client.rankPage(board, limit, skip)
+              : await client.browsePage(
+                  genre,
+                  {
+                    sort:
+                      q.sort || (q.board === "new" ? "最新上架" : "最高热度"),
+                    theme: q.theme || "",
+                    status: q.status || "",
+                    limit,
+                  },
+                  [],
+                  skip,
+                );
+          const cursor = pg.nextOffset ?? pg.nextSkip;
+          return {
+            items: pg.items.map((v: any) => show(v, channel)),
+            next: pg.hasMore && cursor > skip && cursor <= 1000 ? cursor : null,
+            filters:
+              q.board || q.q ? { theme: [], sort: [], status: [] } : filters,
+          };
+        },
+      );
     },
-    detail(id) {
+    async detail(id) {
       if (!/^\d{5,22}$/.test(id)) throw bad();
-      return details.get(id, 120000, async () => {
+      const result = await details.get(id, 120000, async () => {
         const { meta, episodes } = await client.getEpisodes(id);
         const eps = episodes.map((e: any) => ({
           id: e.vid,
@@ -176,6 +298,10 @@ export function production(
         }));
         return { meta: show(meta), episodes: eps };
       });
+      const genre = registry.get(id)?.genre;
+      return genre && !result.meta.genre
+        ? { ...result, meta: { ...result.meta, genre } }
+        : result;
     },
     canPrewarm() {
       const state = guard.state();
@@ -298,7 +424,7 @@ export function production(
       );
     },
     async image(key) {
-      const url = covers.get(key);
+      const url = covers.get(key) ?? homeCovers.get(key);
       if (!url) throw unavailable();
       return pictures.get(key, 300000, async () => {
         const r = await fetch(url, {

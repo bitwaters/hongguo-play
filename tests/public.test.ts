@@ -227,6 +227,32 @@ test("anonymous sessions slide with activity, expire after 24 hours and can be r
   assert.equal((await touch(first.value)).statusCode, 401);
 });
 
+test("cover bursts stay limited independently of catalog and playback requests", async (t) => {
+  const saved = process.env.API_RPM;
+  process.env.API_RPM = "1";
+  t.after(() => {
+    if (saved === undefined) delete process.env.API_RPM;
+    else process.env.API_RPM = saved;
+  });
+  const root = mkdtempSync(join(tmpdir(), "hg-budget-"));
+  const { app } = server({
+    root,
+    webRoot: root,
+    publicIp: host,
+    source: {
+      image: async () => ({ type: "image/png", data: Buffer.from([1]) }),
+    } as unknown as import("../apps/api/catalog/index.ts").Source,
+  });
+  t.after(async () => {
+    await app.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  for (const path of ["/api/v1/images/cover", url]) {
+    assert.equal((await app.inject({ url: path, headers })).statusCode, 200);
+    assert.equal((await app.inject({ url: path, headers })).statusCode, 429);
+  }
+});
+
 test("only public cover images without a new cookie allow private browser caching", async (t) => {
   for (const publicIp of [host, undefined]) {
     const root = mkdtempSync(join(tmpdir(), "hg-cover-"));

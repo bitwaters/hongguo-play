@@ -24,6 +24,8 @@ import {
   Trash2,
   RotateCcw,
   ArrowRight,
+  RefreshCw,
+  Pause,
 } from "lucide-vue-next";
 import {
   api,
@@ -41,9 +43,12 @@ import {
 import type {
   Show,
   Catalog,
+  Home,
   Details,
   Episode,
 } from "../../../packages/contracts/index.ts";
+import { genres, type Genre } from "../../../packages/contracts/index.ts";
+import { useFront, useSeasons } from "./discovery";
 import Episodes from "./Episodes.vue";
 import Rail from "./Rail.vue";
 const route = useRoute(),
@@ -62,6 +67,30 @@ const keyword = ref(params.q || ""),
   focusInput = ref<HTMLInputElement>(),
   stuck = ref(false),
   expanded = ref(false);
+const {
+  feed,
+  active: slide,
+  batch,
+  slides,
+  move,
+  hovered,
+  paused,
+  focused,
+  failed,
+  index,
+  recommended,
+  busy: frontBusy,
+  error: frontError,
+  refresh: refreshFront,
+} = useFront(home, expanded);
+const genre = Object.hasOwn(genres, params.genre)
+  ? (params.genre as Genre)
+  : undefined;
+const board = params.board || "hot";
+const picks = path === "/browse" && params.view === "picks";
+const browse = path === "/browse" && !picks;
+const offsets = ref("");
+const channels = Object.entries(genres);
 const results = shallowRef<Show[]>([]),
   meta = shallowRef<Show>(),
   episodes = shallowRef<Episode[]>(),
@@ -88,8 +117,43 @@ const continued = computed(() =>
     .map((x) => lookup.value[x.meta.id]?.meta || x.meta)
     .filter((x) => target(x).continue),
 );
-const featured = computed(() =>
-  detail ? meta.value : continued.value[0] || results.value[0],
+const {
+  group,
+  loading: seasonsLoading,
+  error: seasonsError,
+  refresh: retrySeasons,
+} = useSeasons(meta);
+const allSeasons = ref(false);
+const seasonStrip = ref<HTMLElement>();
+function locateSeason() {
+  nextTick(() => {
+    const strip = seasonStrip.value,
+      chosen = strip?.querySelector<HTMLElement>(".on");
+    if (strip && chosen)
+      strip.scrollLeft =
+        chosen.offsetLeft - (strip.clientWidth - chosen.offsetWidth) / 2;
+  });
+}
+watch([group, allSeasons], locateSeason);
+const featured = computed(() => (detail ? meta.value : slide.value));
+const mediaError = ref(false);
+watch(
+  () => featured.value?.id,
+  () => (mediaError.value = false),
+);
+const nav = [
+  ["/", "首页"],
+  ...channels.map(([g, t]) => ["/browse?genre=" + g, t]),
+  ["/browse", "分类"],
+  ["/rank", "排行榜"],
+];
+function isTab(url: string) {
+  return browse
+    ? url === (genre ? "/browse?genre=" + genre : "/browse")
+    : path === url;
+}
+const boardTitle = computed(() =>
+  board === "new" ? "新剧榜" : board === "collect" ? "收藏榜" : "热播榜",
 );
 const details = computed(() =>
   meta.value && episodes.value
@@ -97,18 +161,31 @@ const details = computed(() =>
     : undefined,
 );
 const query = computed(() => params.q || "");
+const rails = computed(() => {
+  const reserved = new Set(continued.value.map((s) => s.id));
+  return (feed.value?.rows || [])
+    .map((row) => ({
+      ...row,
+      items: row.items.filter((item) => !reserved.has(item.id)),
+    }))
+    .filter((row) => row.items.length);
+});
 const tab = computed(() =>
   home
     ? "首页"
     : rank
-      ? "排行榜"
+      ? genres[genre || "short_play"] + " · " + boardTitle.value
       : past
         ? "观看历史"
         : saved
           ? "我的收藏"
           : search
             ? "“" + query.value + "” 的搜索结果"
-            : "分类",
+            : picks
+              ? "今日推荐"
+              : genre
+                ? genres[genre]
+                : "分类",
 );
 const text = (s: Show) =>
   s.count
@@ -129,11 +206,10 @@ const searchList = computed(() => {
   return data;
 });
 const heat = computed(() =>
-  rank
-    ? ""
-    : home && featured.value?.id === results.value[0]?.id
-      ? "热播榜 NO. 1"
-      : "",
+  home && featured.value
+    ? (featured.value.genre ? genres[featured.value.genre] + " · " : "") +
+      "今日精选"
+    : "",
 );
 const byDate = computed(() => {
   const dates = new Map<string, typeof log.value>();
@@ -212,13 +288,48 @@ async function load() {
       episodes.value = current.episodes;
       lookup.value[id] = current;
     } else if (!saved && !past) {
+      if (picks) {
+        const data = await api<Home>("home", "GET", undefined, signal);
+        if (!signal.aborted) {
+          results.value = data.batches.flat();
+          page.value = null;
+          seen.value = !data.updating;
+          if (data.updating) {
+            const retry = window.setTimeout(() => {
+              if (active && !signal.aborted) void load();
+            }, 2500);
+            signal.addEventListener("abort", () => clearTimeout(retry), {
+              once: true,
+            });
+          }
+        }
+        return;
+      }
       const q = new URLSearchParams();
       for (const key of ["q", "status", "theme", "sort", "genre", "board"])
         if (params[key]) q.set(key, params[key]);
-      if (rank && !params.theme && !params.status && !params.sort)
-        q.set("board", params.board || "hot");
+      if (rank) {
+        q.set("genre", genre || "short_play");
+        q.set("ranking", "1");
+        q.delete("board");
+        if (genre === "comic_series" && board !== "collect")
+          q.set("board", board === "new" ? "new" : "hot");
+        else
+          q.set(
+            "sort",
+            board === "new"
+              ? "最新上架"
+              : board === "collect"
+                ? "最高收藏"
+                : "最高热度",
+          );
+      }
+      if (browse && !genre) {
+        q.set("genre", "all");
+        if (offsets.value) q.set("offsets", offsets.value);
+      }
       q.set("cursor", String(page.value || 0));
-      q.set("limit", home ? "15" : "24");
+      q.set("limit", "24");
       const result = await api<Catalog>(
         "catalog?" + q,
         "GET",
@@ -232,6 +343,7 @@ async function load() {
         ).values(),
       ];
       filters.value = result.filters;
+      offsets.value = result.offsets || "";
       if (search && !filters.value.theme.length) {
         const tags = [
           ...new Set(
@@ -338,7 +450,7 @@ onActivated(() => {
   historyOpen.value = false;
   window.addEventListener("scroll", onScroll, { passive: true });
   onScroll();
-  if (!seen.value || detail) void load();
+  if (!home && (!seen.value || detail || picks)) void load();
   if (home || past || saved) void refreshHistory();
   nextTick(() => {
     if (focus?.isConnected) focus.focus({ preventScroll: true });
@@ -369,14 +481,10 @@ onBeforeUnmount(leave);
         >
         <nav>
           <RouterLink
-            v-for="[url, t] of [
-              ['/', '首页'],
-              ['/browse', '分类'],
-              ['/rank', '排行榜'],
-            ]"
+            v-for="[url, t] of nav"
             :key="url"
             :to="url"
-            :class="{ selected: path === url }"
+            :class="{ selected: isTab(url) }"
             >{{ t }}</RouterLink
           >
         </nav>
@@ -436,11 +544,22 @@ onBeforeUnmount(leave);
     </header>
     <main class="wrap main-content">
       <template v-if="home || detail">
-        <section class="hero" :class="{ detail }">
+        <section
+          class="hero"
+          :class="{ detail }"
+          @mouseenter="hovered = true"
+          @mouseleave="hovered = false"
+          @focusin="focused = true"
+          @focusout="focused = false"
+        >
           <template v-if="featured">
-            <div class="billboard" :class="{ portrait: !featured.hero }">
+            <div
+              class="billboard"
+              :key="featured.id"
+              :class="{ portrait: !featured.hero || mediaError }"
+            >
               <img
-                v-if="featured.cover && !featured.hero"
+                v-if="featured.cover && (!featured.hero || mediaError)"
                 class="blur"
                 :src="featured.cover"
                 alt=""
@@ -449,12 +568,18 @@ onBeforeUnmount(leave);
                 :key="featured.id"
                 class="feature-art"
                 fetchpriority="high"
-                :src="featured.hero || featured.cover"
+                :src="(!mediaError && featured.hero) || featured.cover"
                 alt=""
-                @error="fallback"
+                @error="
+                  featured.hero && featured.cover && !mediaError
+                    ? (mediaError = true)
+                    : home && slides.length > 1
+                      ? failed.add(featured.id)
+                      : fallback($event)
+                "
               />
             </div>
-            <div class="hero-copy">
+            <div class="hero-copy" :key="'copy-' + featured.id">
               <div v-if="heat" class="heat">
                 <Flame fill="#ff374a" :color="'#ff374a'" :size="19" />{{ heat }}
               </div>
@@ -468,6 +593,9 @@ onBeforeUnmount(leave);
                 {{ featured.title }}
               </h1>
               <div class="facts">
+                <span v-if="detail && featured.genre">{{
+                  genres[featured.genre]
+                }}</span>
                 <span v-if="featured.count">{{ text(featured) }}</span><span
                   v-if="featured.tags.length"
                   >{{ featured.tags.slice(0, 3).join(" · ") }}</span
@@ -495,6 +623,17 @@ onBeforeUnmount(leave);
                 <button v-if="home" class="secondary" @click="go(featured)">
                   <Info :size="22" />查看详情
                 </button>
+                <button
+                  v-if="home"
+                  class="heart-btn"
+                  :aria-label="library.saved[featured.id] ? '取消收藏' : '收藏'"
+                  @click="toggle(featured)"
+                >
+                  <Heart
+                    :size="21"
+                    :fill="library.saved[featured.id] ? '#ff384d' : 'none'"
+                  />
+                </button>
                 <template v-else
                   ><button class="secondary" @click="toggle(featured)">
                     <Heart
@@ -509,9 +648,71 @@ onBeforeUnmount(leave);
               </div>
             </div>
           </template>
-          <div v-else-if="busy" class="hero-skeleton skeleton"></div>
+          <div
+            v-else-if="home ? frontBusy : busy"
+            class="hero-skeleton skeleton"
+          ></div>
+          <div v-if="home && slides.length > 1" class="spot-nav">
+            <button @click="move(index - 1)" aria-label="上一张">
+              <ChevronLeft :size="18" />
+            </button>
+            <button
+              v-for="(s, i) in slides"
+              :key="s.id"
+              class="spot-dot"
+              :aria-label="'切换到' + s.title"
+              :aria-pressed="slide?.id === s.id"
+              @click="move(i)"
+            ></button>
+            <button @click="move(index + 1)" aria-label="下一张">
+              <ChevronRight :size="18" />
+            </button>
+            <button
+              @click="paused = !paused"
+              :aria-label="paused ? '自动轮播' : '暂停轮播'"
+              class="auto-rotate"
+            >
+              <component :is="paused ? Play : Pause" :size="14" />
+            </button>
+          </div>
         </section>
         <section v-if="details" class="selection-main">
+          <section class="seasons" v-if="group.length">
+            <div class="section-title">
+              <h2>选季</h2>
+              <small>已收录 {{ group.length }} 季</small>
+              <div class="space"></div>
+              <button v-if="group.length > 5" @click="allSeasons = !allSeasons">
+                {{ allSeasons ? "收起" : "展开全部" }}<ChevronDown :size="15" />
+              </button>
+            </div>
+            <div
+              class="season-strip"
+              ref="seasonStrip"
+              :class="{ open: allSeasons }"
+            >
+              <RouterLink
+                v-for="s in group"
+                :key="s.id"
+                :to="'/series/' + s.id"
+                :class="{ on: id === s.id }"
+                :title="s.title"
+                >第 {{ s.season }} 季<small v-if="s.count"
+                  >{{ s.count }} 集</small
+                ></RouterLink
+              >
+            </div>
+          </section>
+          <p class="season-status" v-else-if="seasonsLoading && meta?.season">
+            正在查找其他季…
+          </p>
+          <button
+            class="season-status"
+            v-else-if="seasonsError"
+            @click="retrySeasons"
+          >
+            重新查找其他季
+          </button>
           <div class="section-title">
             <h2>选集</h2>
             <small>{{ text(details.meta) }}</small>
@@ -539,33 +740,34 @@ onBeforeUnmount(leave);
           @play="watchItem"
           @go="go"
         />
+        <div class="local-error" v-if="frontError" role="alert">
+          {{ frontError }}<button @click="refreshFront">重试</button>
+        </div>
         <Rail
+          v-if="recommended.length || frontBusy"
           title="今日推荐"
-          to="/browse"
-          :items="results"
-          :busy="busy"
+          :to="feed?.updating ? undefined : '/browse?view=picks'"
+          :items="recommended"
+          :busy="frontBusy"
+          :key="'picks' + batch"
           @play="watchItem"
           @go="go"
-        />
+        >
+          <button
+            class="shuffle"
+            v-if="feed && !feed.updating && feed.batches.length > 1"
+            @click="batch = (batch + 1) % feed.batches.length"
+          >
+            <RefreshCw :size="15" />换一批
+          </button>
+        </Rail>
         <Rail
-          title="热播榜"
-          to="/rank"
-          query="board=hot"
-          rank
-          @play="watchItem"
-          @go="go"
-        />
-        <Rail
-          title="都市故事"
-          to="/browse?theme=都市"
-          query="theme=都市"
-          @play="watchItem"
-          @go="go"
-        />
-        <Rail
-          title="最近上新"
-          to="/browse?sort=最新上架"
-          query="sort=最新上架"
+          v-for="row in rails"
+          :key="row.title"
+          :title="row.title"
+          :to="row.to"
+          :items="row.items"
+          lazy
           @play="watchItem"
           @go="go"
         />
@@ -575,7 +777,7 @@ onBeforeUnmount(leave);
           <h1>{{ tab }}</h1>
           <small v-if="search || rank">{{
             rank
-              ? "更新于 " + bottomTime
+              ? "加载于 " + bottomTime
               : "已加载 " + results.length + " 部短剧"
           }}</small>
           <div class="space"></div>
@@ -591,6 +793,50 @@ onBeforeUnmount(leave);
           >
             <History :size="16" />搜索历史<ChevronDown :size="13" />
           </button>
+        </div>
+        <div v-if="browse || rank" class="choice-row">
+          <div class="chips">
+            <button
+              v-if="browse"
+              :class="{ act: !genre }"
+              @click="filter('genre', '')"
+            >
+              全部剧种
+            </button>
+            <button
+              v-for="[g, t] in channels"
+              :key="g"
+              :class="{ act: (genre || (rank ? 'short_play' : '')) === g }"
+              @click="filter('genre', g)"
+            >
+              {{ t }}
+            </button>
+          </div>
+          <div v-if="rank" class="chips">
+            <button
+              v-for="[k, label] in [
+                ['hot', '热播榜'],
+                ['new', '新剧榜'],
+                ['collect', '收藏榜'],
+              ]"
+              :key="k"
+              :class="{ act: board === k }"
+              @click="filter('board', k)"
+            >
+              {{ label }}
+            </button>
+          </div>
+          <small v-if="rank">{{
+            genre === "comic_series" && board !== "collect"
+              ? "漫剧榜单"
+              : "按" +
+                (board === "new"
+                  ? "上架时间"
+                  : board === "collect"
+                    ? "收藏数"
+                    : "热度") +
+                "排序"
+          }}</small>
         </div>
         <template v-if="past">
           <div class="filters">
@@ -650,7 +896,9 @@ onBeforeUnmount(leave);
         <template v-else>
           <div
             class="filters"
-            v-if="!saved && (filters.theme.length || filters.sort.length)"
+            v-if="
+              !saved && !rank && (filters.theme.length || filters.sort.length)
+            "
           >
             <div class="chips" v-if="filters.theme.length">
               <button

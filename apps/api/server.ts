@@ -1,3 +1,4 @@
+import { homeFeed } from "./catalog/discovery.ts";
 import Fastify, { type FastifyRequest } from "fastify";
 import serve from "@fastify/static";
 import {
@@ -90,9 +91,12 @@ export function server(o: Options = {}) {
   const owner = (req: FastifyRequest) => viewers.get(req)!.owner;
   const access = new Map<string, { identity: string; end: number }>();
   const buckets = new Map<string, { count: number; end: number }>();
+  const apiBudget = number("API_RPM", 180);
   const budgets = {
     media: number("MEDIA_RPM", 1200),
-    api: number("API_RPM", 180),
+    api: apiBudget,
+    // Scrolling through posters must not exhaust the playback creation budget.
+    covers: apiBudget,
     state: number("STATE_RPM", 180),
   };
   const base = path.resolve(o.webRoot || "apps/web/dist");
@@ -381,7 +385,11 @@ export function server(o: Options = {}) {
       const state =
         r.routeOptions.url.startsWith(prefix + "/playbacks/") &&
         (r.method === "GET" || r.routeOptions.url.endsWith("/measurement"));
-      throttle(rateKey, state || r.method === "DELETE" ? "state" : "api");
+      const covers = r.routeOptions.url === prefix + "/images/:id";
+      throttle(
+        rateKey,
+        covers ? "covers" : state || r.method === "DELETE" ? "state" : "api",
+      );
     }
   });
   app.get("/health", async (r, reply) => {
@@ -421,6 +429,15 @@ export function server(o: Options = {}) {
     return reply.code(ready ? 200 : 503).send({ ready, ...stats });
   });
   app.get(prefix + "/instance", async () => ({ instance: sessions.instance }));
+  const home = homeFeed(async (q) => {
+    const { items } = await source.list(q);
+    source.keepCovers?.(items);
+    return items;
+  });
+  app.get(prefix + "/home", async () => home());
+  app.get(prefix + "/series/:id/seasons", async (r) => ({
+    items: (await source.seasons?.(get(r))) ?? [],
+  }));
   app.get(prefix + "/catalog", async (r) => {
     const q = r.query as Input;
     if (Object.values(q).some((v) => typeof v !== "string")) throw bad();

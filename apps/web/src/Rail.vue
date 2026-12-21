@@ -18,6 +18,7 @@ import {
   RotateCcw,
 } from "lucide-vue-next";
 import { api, library, toggle, resume, clock } from "./data";
+import { genres } from "../../../packages/contracts/index.ts";
 import type {
   Catalog,
   Show,
@@ -25,6 +26,7 @@ import type {
 } from "../../../packages/contracts/index.ts";
 const props = defineProps<{
   title?: string;
+  lazy?: boolean;
   to?: string;
   query?: string;
   grid?: boolean;
@@ -133,6 +135,7 @@ function scroll(dir: number) {
     <div class="section-title" v-if="title">
       <h2>{{ title }}</h2>
       <div class="space"></div>
+      <slot />
       <RouterLink v-if="to" :to="to"
         >{{ wide ? "全部历史" : "查看全部" }} <ChevronRight :size="15"
       /></RouterLink>
@@ -168,7 +171,7 @@ function scroll(dir: number) {
               v-if="item.cover && !failed.has(item.id)"
               v-cover
               :data-cover="(wide && item.hero) || item.cover"
-              :loading="i < 7 ? 'eager' : 'lazy'"
+              :loading="!lazy && i < 7 ? 'eager' : 'lazy'"
               @error="failed.add(item.id)"
               alt=""
             />
@@ -176,6 +179,12 @@ function scroll(dir: number) {
             <span v-if="!wide && item.count"
               >{{ item.status === "完结" ? "全 " : item.status ? "更新至 " : ""
               }}{{ item.count }} 集</span
+            >
+            <em v-if="item.genre && !wide" class="kind" :class="item.genre">{{
+              genres[item.genre]
+            }}</em>
+            <em v-if="item.season && !wide" class="season-badge"
+              >第 {{ item.season }} 季</em
             >
             <b v-if="rank">{{ i + 1 }}</b>
             <template v-if="wide"

@@ -11,12 +11,12 @@
 
 - `local` 只发布回环端口，也用于通用 HTTPS 反代。`public` 开启匿名 IP 入口。`tls` 在 IP 入口上增加短期 IP 证书。`gateway` 启用受邀口令。
 - `direct` 主站直取。`origins` 读取自定义节点。`legacy` 使用香港和上海配置。`egress` 使用已有的[外部媒体代理](upstream.md#可选的媒体出口)。四者互斥。
-- `build` 基于当前提交在本机构建。`image` 仅拉取 GHCR 预构建镜像，适用于目标版本已发布且可拉取时。当前仓库版本对应 `v2.6.0`。可在命令前设置 `HG_TAG` 选用明确的镜像版本。
+- `build` 基于当前提交在本机构建。`image` 仅拉取 GHCR 预构建镜像，适用于目标版本已发布且可拉取时。当前仓库版本对应 `v2.7.0`。可在命令前设置 `HG_TAG` 选用明确的镜像版本。
 
 ### 验证预构建镜像
 
 ```bash
-docker buildx imagetools inspect ghcr.io/bitwaters/hongguo-play:v2.6.0
+docker buildx imagetools inspect ghcr.io/bitwaters/hongguo-play:v2.7.0
 ./hongguo up local direct image
 ```
 
