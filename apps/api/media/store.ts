@@ -390,6 +390,34 @@ export class Store {
     }
     return size;
   }
+  adopt(hit: Job) {
+    // A prewarm can be just about to time out. If its prefix cannot be
+    // safely resumed, confirm new published bytes before serving it. Never
+    // stall an existing viewer or restart the upstream stall timer.
+    if (
+      !hit.watchers &&
+      hit.warm &&
+      !hit.done &&
+      hit.lastByte != null &&
+      hit.reader
+    ) {
+      const idleMs = Math.round(performance.now() - hit.lastByte);
+      const defer =
+        !hit.canResume &&
+        idleMs >= 5000 &&
+        hit.reader.available < hit.reader.size;
+      if (defer) hit.adoptionFloor = hit.reader.available;
+      this.onEvent?.({
+        event: "prewarm_adopt",
+        request: hit.request,
+        idleMs,
+        remainingStallMs: Math.max(0, 15000 - idleMs),
+        resumable: !!hit.canResume,
+        defer,
+      });
+    }
+    hit.watchers++;
+  }
   async attach(
     show: string,
     ep: string,
@@ -422,32 +450,7 @@ export class Store {
       hit.timer = undefined;
       if (warm) hit.warm++;
       else {
-        // A prewarm can be just about to time out. If its prefix cannot be
-        // safely resumed, confirm new published bytes before serving it. Never
-        // stall an existing viewer or restart the upstream stall timer.
-        if (
-          !hit.watchers &&
-          hit.warm &&
-          !hit.done &&
-          hit.lastByte != null &&
-          hit.reader
-        ) {
-          const idleMs = Math.round(performance.now() - hit.lastByte);
-          const defer =
-            !hit.canResume &&
-            idleMs >= 5000 &&
-            hit.reader.available < hit.reader.size;
-          if (defer) hit.adoptionFloor = hit.reader.available;
-          this.onEvent?.({
-            event: "prewarm_adopt",
-            request: hit.request,
-            idleMs,
-            remainingStallMs: Math.max(0, 15000 - idleMs),
-            resumable: !!hit.canResume,
-            defer,
-          });
-        }
-        hit.watchers++;
+        this.adopt(hit);
       }
       if (hit.done) this.counters.hit++;
       else this.counters.merged++;

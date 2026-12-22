@@ -20,9 +20,9 @@ let pending = [];
 let supplyModule;
 const moduleReady = new Promise(resolve => { supplyModule = resolve; });
 const stage = name => postMessage({type: 'stage', name});
-async function open(url, parallel) {
+async function open(url, parallel, seed) {
   stage('workerMs');
-  pages = new MediaPages(url);
+  pages = new MediaPages(url, undefined, seed);
   // This worker exists only on the HEVC software path. Share the same module
   // promise with HEVCDecoder.create while fetching the first media page.
   if (!parallel) supplyModule();
@@ -148,7 +148,7 @@ function schedule() {
 self.onmessage = async ({ data }) => {
   try {
     if (data.type === 'module') return supplyModule(data.module);
-    if (data.type === 'open') return await open(data.url, data.parallel);
+    if (data.type === 'open') return await open(data.url, data.parallel, data.seed);
     if (data.type === 'audio') return await audio(data.index);
     if (data.type === 'seek') await seek(data);
     if (data.type === 'credit' && data.epoch === epoch) credit += data.count;

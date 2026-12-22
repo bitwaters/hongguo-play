@@ -5,7 +5,7 @@ const MAX_PAGES = 16;
 const MAX_BOX = 16 * 1024 * 1024;
 
 export class MediaPages {
-  constructor(url, signal) {
+  constructor(url, signal, seed, stage) {
     this.signal = signal;
     this.url = url;
     this.pages = new Map();
@@ -14,6 +14,14 @@ export class MediaPages {
     this.pending = new Map();
     this.serial = 0;
     this.failure = null;
+    this.stage = stage;
+    if (seed && seed.url === url && seed.etag && seed.size > 0) {
+      this.size = seed.size;
+      this.etag = seed.etag;
+      this.tailPage = seed.tailPage;
+      this.pages = new Map(seed.pages);
+    }
+    signal?.addEventListener('abort', () => this.cancelPending(), {once:true});
   }
 
   async fetchPage(start, slot) {
@@ -49,6 +57,7 @@ export class MediaPages {
         if (done) break;
         if (!value.byteLength) continue;
         if (value.byteLength > length - slot.received) throw Error('媒体分段超出请求范围');
+        if (!this.sawBytes) { this.sawBytes = true; this.stage?.('rangeMs'); }
         data.set(value, slot.received);
         slot.received += value.byteLength;
         // Report bytes consumed by this reader, even if the range is later cancelled.
@@ -174,10 +183,26 @@ export class MediaPages {
         const joined = new Uint8Array(ftyp.length + moov.length);
         joined.set(ftyp);
         joined.set(moov, ftyp.length);
+        this.stage?.('indexMs');
         return joined.buffer;
       }
       offset += size;
     }
     throw Error('找不到视频索引');
+  }
+}
+
+// Byte-only preparation for constrained devices. Transfer complete validated
+// pages, never partial prefixes, and only to the same authorized stream.
+export async function preload(url, signal, stage) {
+  const reader = new MediaPages(url, signal, undefined, stage);
+  try {
+    await reader.metadata();
+    await Promise.all([...reader.pending.values()].map(slot => slot.promise));
+    signal.throwIfAborted();
+    const {etag, size, pages, tailPage} = reader;
+    if (etag && pages.has(0)) return {url, etag, size, pages, tailPage};
+  } finally {
+    reader.cancelPending();
   }
 }

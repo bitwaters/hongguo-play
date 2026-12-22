@@ -1,6 +1,6 @@
 import { ref, watch, type Ref } from "vue";
 
-// One decoder. Hold a copy of the last frame until the replacement actually renders.
+// Fallback for unprepared transitions. Hold a copy of the last frame until the replacement actually renders.
 export function useHandoff(
   frame: Ref<boolean>,
   status: Ref<string>,
@@ -51,7 +51,7 @@ export function useHandoff(
       timer = window.setTimeout(() => (indicator.value = "label"), 1250);
     }, 250);
   }
-  watch([frame, failure, status], ([ready, error, text]) => {
+  watch([frame, failure, status, switching], ([ready, error, text]) => {
     if (switching.value && (ready || error || /点击|重试|失败|离线/.test(text)))
       finish();
   });

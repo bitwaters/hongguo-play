@@ -1,7 +1,7 @@
 name: hongguo-desktop
 services:
   app:
-    image: hongguo-desktop:${VERSION:-2.8.2}
+    image: hongguo-desktop:${VERSION:-2.9.0}
     build: .
     init: true
     restart: unless-stopped
@@ -23,6 +23,8 @@ services:
       MIN_FREE_MIB: ${MIN_FREE_MIB:-256}
       DOWNLOAD_LIMIT: ${DOWNLOAD_LIMIT:-0}
       PLAY_LIMIT: ${PLAY_LIMIT:-0}
+      NEXT_READAHEAD: ${NEXT_READAHEAD:-1}
+      NEXT_DECODE: ${NEXT_DECODE:-1}
       MEDIA_RPM: ${MEDIA_RPM:-1200}
       API_RPM: ${API_RPM:-180}
       STATE_RPM: ${STATE_RPM:-180}

@@ -6,7 +6,7 @@
 
 ~~~bash
 export PUBLIC_IP=192.0.2.10
-export VERSION="2.8.2-$(git rev-parse --short=7 HEAD)"
+export VERSION="2.9.0-$(git rev-parse --short=7 HEAD)"
 docker compose -f compose.yaml -f compose.public.yaml config --quiet
 docker compose -f compose.yaml -f compose.public.yaml up -d --build --wait
 curl -fsSI "http://${PUBLIC_IP}:3100/"

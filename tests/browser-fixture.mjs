@@ -29,6 +29,8 @@ const episodes = Array.from({ length: 83 }, (_, i) => ({
 }));
 const root = fs.mkdtempSync(join(tmpdir(), "hg-ui-"));
 const file = join(root, "clip.mp4");
+const bench = process.env.HANDOFF_TEST === "1";
+const codec = process.env.TEST_CODEC === "hevc" ? "hevc" : "h264";
 const source = {
   async list(q) {
     const from = Number(q.cursor || 0);
@@ -66,11 +68,11 @@ const source = {
     return ["10001", "10002"].map(meta);
   },
   async resolve() {
-    return [
+    const rows = [
       {
         track: {
           trackId: "sample",
-          codec: "h264",
+          codec,
           width: 320,
           height: 480,
           bitrate: 180000,
@@ -81,6 +83,12 @@ const source = {
         cachedOnly: true,
       },
     ];
+    if (process.env.HANDOFF_FAULTS)
+      rows.push({
+        ...rows[0],
+        track: { ...rows[0].track, trackId: "lower", width: 160, height: 240 },
+      });
+    return rows;
   },
 };
 const { app, store } = server({
@@ -98,22 +106,45 @@ try {
       "lavfi",
       "-i",
       "testsrc2=size=320x480:rate=24",
+      ...(bench
+        ? [
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=750:sample_rate=48000",
+            "-vf",
+            "drawtext=text='%{n}':fontsize=36:fontcolor=white:x=16:y=16",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+          ]
+        : []),
       "-t",
-      "12",
+      bench ? "5.12" : "12",
       "-c:v",
-      "libx264",
+      ...(codec === "hevc"
+        ? [
+            "libx265",
+            "-x265-params",
+            "pools=none:frame-threads=1:log-level=error",
+            "-tag:v",
+            "hvc1",
+          ]
+        : ["libx264"]),
+      "-g",
+      "24",
       "-preset",
       "ultrafast",
       "-pix_fmt",
       "yuv420p",
-      "-movflags",
-      "+faststart",
+      ...(bench && codec === "hevc" ? [] : ["-movflags", "+faststart"]),
       file,
     ],
     { stdio: "inherit" },
   );
   if (r.status !== 0) throw r.error || new Error("ffmpeg sample failed");
-  for (const ep of episodes.slice(0, 5)) {
+  for (const ep of episodes.slice(0, 7)) {
     fs.linkSync(
       file,
       join(store.root, hash("10001:" + ep.id + ":sample:v1") + ".mp4"),
@@ -122,7 +153,16 @@ try {
   const address = await app.listen({ host: "127.0.0.1", port: 0 });
   const child = spawn(
     "python3",
-    ["-B", "-u", "tests/browser_smoke.py", address],
+    [
+      "-B",
+      "-u",
+      process.env.HANDOFF_FAULTS
+        ? "tests/handoff_cancel.py"
+        : bench
+          ? "tests/handoff_smoke.py"
+          : "tests/browser_smoke.py",
+      address,
+    ],
     { stdio: "inherit" },
   );
   process.exitCode = await new Promise((resolve, reject) =>

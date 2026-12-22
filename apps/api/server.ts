@@ -525,6 +525,23 @@ export function server(o: Options = {}) {
         jobRequest: s.job.request,
         replacement: firstPresentation === false,
         ...startupTimes(m),
+        transition: ["auto", "manual"].includes(m.transition)
+          ? m.transition
+          : undefined,
+        handoff: [
+          "ready",
+          "bytes",
+          "server",
+          "device",
+          "unready",
+          "expired",
+          "rejected",
+          "error",
+          "resume",
+        ].includes(m.handoff)
+          ? m.handoff
+          : undefined,
+        resolution: Math.min(s.job.media.track.width, s.job.media.track.height),
         path: m.path,
         ms: m.ms,
         delivery: s.job.delivery,
@@ -552,6 +569,10 @@ export function server(o: Options = {}) {
     if (!ready) throw new Fault(503, "NOT_READY", "服务暂不可用");
     return sessions.prewarm(owner(r), payload(r));
   });
+  app.post(prefix + "/prewarm/:id/authorize", async (r) => {
+    if (!ready) throw new Fault(503, "NOT_READY", "服务暂不可用");
+    return sessions.authorize(owner(r), get(r), payload(r));
+  });
   app.delete(prefix + "/prewarm/:id", async (r, reply) => {
     sessions.drop(get(r), owner(r));
     return reply.code(204).send();
@@ -559,7 +580,10 @@ export function server(o: Options = {}) {
   app.get("/stream/:id", async (r, reply) => {
     const started = performance.now();
     const who = owner(r),
-      s = sessions.lookup(who, get(r), true),
+      preview = sessions.warming.has(get(r)),
+      s = preview
+        ? sessions.preview(who, get(r))
+        : sessions.lookup(who, get(r), true),
       seq = ++s.seq;
     const cancel = new AbortController(),
       signal = AbortSignal.any([cancel.signal, s.stop.signal]);
@@ -597,13 +621,27 @@ export function server(o: Options = {}) {
         throw e;
       }
       const { start, end, status } = span;
+      if (preview) {
+        // Only aligned start pages and the final index pages may be read.
+        const page = 256 * 1024;
+        if (
+          status !== 206 ||
+          start % page ||
+          end - start + 1 > page ||
+          (start >= 4 * page &&
+            start < Math.max(0, Math.ceil(size / page) - 2) * page)
+        )
+          throw new Fault(416, "RANGE", "候播分段超出范围");
+        if (r.method === "GET")
+          sessions.warmStats.previewBytes += end - start + 1;
+      }
       s.waiting++;
       try {
         await store.waitReadable(s.job, reader, start, signal);
       } finally {
         s.waiting--;
       }
-      if (r.method === "GET" && !firstRanges.has(s)) {
+      if (!preview && r.method === "GET" && !firstRanges.has(s)) {
         firstRanges.add(s);
         log({
           event: "first-readable",
@@ -625,10 +663,11 @@ export function server(o: Options = {}) {
       if (r.method === "HEAD") return reply.send();
       const data = Readable.from(store.read(s.job, reader, start, end, signal));
       data.on("error", (e) => {
-        if (!signal.aborted) sessions.fail(s, e, r.id, "stream", null, seq);
+        if (!preview && !signal.aborted)
+          sessions.fail(s, e, r.id, "stream", null, seq);
       });
       reply.raw.once("finish", () => {
-        if (seq >= s.latest && !signal.aborted) {
+        if (!preview && seq >= s.latest && !signal.aborted) {
           s.latest = seq;
           if (s.failure) {
             s.failure = null;
@@ -639,7 +678,8 @@ export function server(o: Options = {}) {
       return reply.send(data);
     } catch (e) {
       if (cancel.signal.aborted) return;
-      if (!signal.aborted) sessions.fail(s, e, r.id, "stream", undefined, seq);
+      if (!preview && !signal.aborted)
+        sessions.fail(s, e, r.id, "stream", undefined, seq);
       throw e;
     }
   });

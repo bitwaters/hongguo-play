@@ -11,6 +11,20 @@ const stages = [
   "indexMs",
   "decoderMs",
   "audioMs",
+  "firstDecodedMs",
+  "fifthDecodedMs",
+  "warmLeadMs",
+  "previewLeadMs",
+  "previewRangeMs",
+  "previewIndexMs",
+  "previewFirstMs",
+  "previewFifthMs",
+  "previewAudioMs",
+  "previewPaintMs",
+  "permitMs",
+  "swapMs",
+  "visibleMs",
+  "ackMs",
 ] as const;
 export function startupTimes(value: Record<string, unknown>) {
   const accepted: Partial<Record<(typeof stages)[number], number>> = {};

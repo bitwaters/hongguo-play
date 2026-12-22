@@ -843,7 +843,11 @@ nav .selected:after {
   height: 100%;
   object-fit: contain;
 }
-.screen.is-soft video {
+.screen .deck[aria-hidden="true"] {
+  opacity: 0;
+  pointer-events: none;
+}
+.screen .deck.is-soft video {
   visibility: hidden;
 }
 .controls {

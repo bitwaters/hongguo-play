@@ -23,6 +23,7 @@ export function attachAudio(video, worker, info, signal, fail) {
         }
       }
       for (let i = first; i < starts.length && starts[i] < time + 5; i++) {
+        if (video.dataset?.standby && i > first) break;
         if (loaded.has(i)) continue;
         requested = i;
         worker.postMessage({ type: 'audio', index: i });
@@ -49,6 +50,7 @@ export function attachAudio(video, worker, info, signal, fail) {
       buffer.appendBuffer(info.init);
     } catch (e) { fail(e.message); }
   }, options);
+  video.addEventListener('activated', pump, options);
   video.addEventListener('timeupdate', pump, options);
   video.addEventListener('seeking', pump, options);
   signal.addEventListener('abort', () => URL.revokeObjectURL(url), { once: true });

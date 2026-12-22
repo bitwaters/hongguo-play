@@ -557,3 +557,175 @@ test("closing the first HTTP range before readiness leaves the shared session he
   assert.deepEqual(Buffer.from(await ok.arrayBuffer()), data);
   assert.equal(store.counters.started, 1);
 });
+
+async function standbyFixture(t: import("node:test").TestContext) {
+  const { sessions, start, incoming, file } = stages(t);
+  sessions.limit = 1;
+  const { request, parent } = await start();
+  const body = {
+    ...request,
+    episodeId: "next",
+    quality: 720,
+    downshift: false,
+    preview: true,
+    previous: parent.sessionId,
+  };
+  const warm = await sessions.prewarm("me", body);
+  assert.ok(warm.id && warm.preview);
+  const id = warm.id;
+  assert.equal(warm.preview.path, "/stream/" + id);
+  incoming.resolve(
+    new Response(file, { headers: { "Content-Length": String(file.length) } }),
+  );
+  const preview = sessions.preview("me", id);
+  await preview.job.ready.promise;
+  return {
+    sessions,
+    id,
+    preview,
+    body: { ...body, prewarmId: id, activate: true },
+  };
+}
+test("candidate reads and the playback grant never take a second slot, activation is idempotent", async (t) => {
+  const { sessions, id, body, preview } = await standbyFixture(t);
+  const open = () => sessions.start("me", body, "next", () => true);
+  assert.throws(() => sessions.preview("other", id));
+  assert.throws(() => sessions.lookup("me", id, true));
+  await assert.rejects(open());
+  await assert.rejects(sessions.authorize("other", id, body));
+  await assert.rejects(sessions.authorize("me", id, { ...body, quality: 360 }));
+  const grant = await sessions.authorize("me", id, body);
+  assert.ok(grant.validMs > 0 && grant.validMs <= 5500);
+  assert.equal(sessions.count, 1);
+  assert.equal(sessions.lookup("me", body.previous, true).ep, "ep");
+  assert.equal(preview.job.presented || false, false);
+  for (const key of ["episodeId", "seriesId", "previous"])
+    await assert.rejects(
+      sessions.start("me", { ...body, [key]: "wrong" }, "x", () => true),
+    );
+  await assert.rejects(sessions.start("me", body, "denied", () => false));
+  assert.equal((await open()).sessionId, id);
+  assert.equal((await open()).sessionId, id);
+  assert.throws(() => sessions.lookup("me", body.previous, true));
+  assert.equal(sessions.warmStats.activated, 1);
+  assert.equal(sessions.count, 1);
+  assert.equal(preview.job.watchers, 1);
+  assert.equal(preview.job.warm, 0);
+  sessions.release(preview);
+  assert.equal(sessions.count, 0);
+  assert.equal(preview.job.watchers, 0);
+});
+test("changed version, expiry and cancellation invalidate the candidate without stopping its parent", async (t) => {
+  const { sessions, id, body, preview } = await standbyFixture(t);
+  const resolve = sessions.source.resolve;
+  sessions.source.resolve = async () => [video(720, backup, "changed")];
+  await assert.rejects(sessions.authorize("me", id, body));
+  sessions.source.resolve = resolve;
+  await sessions.authorize("me", id, body);
+  sessions.warming.get(id)!.authorizedUntil = Date.now() - 1;
+  await assert.rejects(sessions.start("me", body, "late", () => true));
+  assert.throws(() => sessions.drop(id, "someone-else"));
+  sessions.drop(id, "me");
+  assert.equal(preview.stop.signal.aborted, true);
+  assert.throws(() => sessions.preview("me", id));
+  assert.equal(sessions.count, 1);
+  sessions.release(sessions.lookup("me", body.previous, true));
+});
+test("candidate endpoint restricts anonymous, full, stale and middle ranges until activation", async (t) => {
+  const { server } = await import("../apps/api/server.ts");
+  const root = mkdtempSync(join(tmpdir(), "hg-preview-"));
+  const source = {
+    detail: async () => ({
+      episodes: [
+        { id: "ep", index: 1, available: true },
+        { id: "next", index: 2, available: true },
+      ],
+    }),
+    resolve: async () => [
+      {
+        ...current,
+        cachedOnly: true,
+        track: { ...current.track, bytes: 2 ** 21 },
+      },
+    ],
+  } as unknown as Source;
+  const { app, store } = server({ root, source });
+  t.after(async () => {
+    await app.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const box = (size: number, type: string) => {
+    const b = Buffer.alloc(size);
+    b.writeUInt32BE(size);
+    b.write(type, 4);
+    return b;
+  };
+  const file = Buffer.concat([
+    box(12, "ftyp"),
+    box(12, "moov"),
+    box(2 ** 21 - 24, "mdat"),
+  ]);
+  for (const ep of ["ep", "next"])
+    writeFileSync(
+      join(
+        store.root,
+        hash(
+          [
+            "show",
+            ep,
+            current.track.trackId,
+            current.track.resourceVersion,
+          ].join(":"),
+        ) + ".mp4",
+      ),
+      file,
+    );
+  const origin = await app.listen({ host: "127.0.0.1", port: 0 });
+  const home = await fetch(origin + "/api/v1/instance");
+  const cookie = home.headers.get("set-cookie")!.split(";")[0];
+  await home.json();
+  const body = { ability, seriesId: "show", episodeId: "ep", quality: 720 };
+  const post = async (path: string, props: object) => {
+    const r = await fetch(origin + "/api/v1/" + path, {
+      method: "POST",
+      headers: { origin, cookie, "content-type": "application/json" },
+      body: JSON.stringify({ ...body, ...props }),
+    });
+    assert.equal(r.status, 200);
+    return (await r.json()) as { sessionId: string; id: string };
+  };
+  const { sessionId } = await post("playbacks", {});
+  const { id } = await post("prewarm", {
+    sessionId,
+    episodeId: "next",
+    preview: true,
+  });
+  assert.ok(id);
+  const get = async (headers: Record<string, string>, status: number) => {
+    const r = await fetch(origin + "/stream/" + id, { headers });
+    await r.arrayBuffer();
+    assert.equal(r.status, status);
+    return r.headers.get("etag");
+  };
+  const range = "bytes=0-262143";
+  await get({ range }, 401);
+  await get({ cookie }, 416);
+  await get({ cookie, range: "bytes=0-262144" }, 416);
+  const middle = "bytes=1048576-1310719";
+  await get({ cookie, range: middle }, 416);
+  await get({ cookie, range, "if-range": '"old"' }, 416);
+  const etag = await get({ cookie, range }, 206);
+  assert.ok(etag);
+  await get({ cookie, range: "bytes=1835008-2097151", "if-range": etag }, 206);
+  await post("prewarm/" + id + "/authorize", {
+    previous: sessionId,
+    episodeId: "next",
+  });
+  await post("playbacks", {
+    previous: sessionId,
+    episodeId: "next",
+    prewarmId: id,
+    activate: true,
+  });
+  assert.equal(await get({ cookie, range: middle }, 206), etag);
+});

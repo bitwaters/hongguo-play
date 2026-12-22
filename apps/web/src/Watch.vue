@@ -51,8 +51,13 @@ import Episodes from "./Episodes.vue";
 const route = useRoute(),
   router = useRouter();
 const details = shallowRef<Details>(),
-  v = ref<HTMLVideoElement>(),
-  canvas = ref<HTMLCanvasElement>(),
+  front = ref(false),
+  videoA = ref<HTMLVideoElement>(),
+  videoB = ref<HTMLVideoElement>(),
+  canvasA = ref<HTMLCanvasElement>(),
+  canvasB = ref<HTMLCanvasElement>(),
+  v = computed(() => (front.value ? videoB.value : videoA.value)),
+  canvas = computed(() => (front.value ? canvasB.value : canvasA.value)),
   shell = ref<HTMLElement>(),
   toggleBtn = ref<HTMLButtonElement>(),
   panel = ref<HTMLElement>();
@@ -70,7 +75,24 @@ let opened = false,
   timer = 0,
   hide = 0,
   observer: ResizeObserver;
-const p = engine(v, canvas, (e) => choose(e, true), queueSeason);
+const p = engine(
+  v,
+  canvas,
+  (e) => choose(e, true),
+  queueSeason,
+  () => {
+    const video = front.value ? videoA.value : videoB.value;
+    const surface = front.value ? canvasA.value : canvasB.value;
+    if (video && surface)
+      return {
+        video,
+        canvas: surface,
+        show() {
+          front.value = !front.value;
+        },
+      };
+  },
+);
 const {
   active,
   mode,
@@ -222,6 +244,7 @@ function queueSeason() {
     }
   }, 1000);
 }
+
 watch(playing, (value) => {
   if (value) cancelNext();
 });
@@ -516,9 +539,15 @@ watch(
       }"
     >
       <div class="screen" @click="screenClick" @dblclick="fullscreen">
-        <video ref="v" playsinline disablepictureinpicture></video
-        ><canvas hidden ref="canvas"></canvas
-        ><canvas
+        <div class="deck" :aria-hidden="front">
+          <video ref="videoA" playsinline disablepictureinpicture></video>
+          <canvas hidden ref="canvasA"></canvas>
+        </div>
+        <div class="deck" :aria-hidden="!front">
+          <video ref="videoB" playsinline disablepictureinpicture></video>
+          <canvas hidden ref="canvasB"></canvas>
+        </div>
+        <canvas
           ref="still"
           hidden
           class="still-frame"

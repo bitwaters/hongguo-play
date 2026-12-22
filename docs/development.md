@@ -44,3 +44,19 @@ IMAGE="$IMAGE" bash ops/https-check/check.sh < "$SAMPLE"
 在已有生产构建的仓库根目录运行 `npm run test:ui`。准备环境时需要 Python 3、Playwright、支持 H.264 的 Chromium 或 Chrome，以及包含 libx264 的 FFmpeg。首次使用可以在虚拟环境内执行 `python3 -m pip install playwright==1.62.0`。浏览器在非标准路径时用 `CHROME_BIN` 指定可执行文件。前端修改后先运行 `npm run build`。
 
 测试只监听回环地址，使用临时目录、固定的两季目录和 FFmpeg 生成的短片。测试覆盖多页筛选、窄屏榜单、首次观看、收藏撤销、全屏连播、跨季定位、慢加载、错误跳转和观看历史。运行时不请求上游目录或视频。失败时检查断言对应的页面操作和本机浏览器编解码能力。
+
+### 相邻切集对照
+
+先按页面测试说明构建。FFmpeg 需要支持 drawtext、libx264、libx265 和 AAC。选用至少 4 个逻辑处理器且内存充足的 Chromium 测试机，关闭省流量模式。下面在本机临时目录生成带帧号和 750 Hz 连续音调的样片，分别验证文件头索引和文件尾索引。每组从头连续播放并切换 5 次。
+
+```bash
+for codec in h264 hevc
+do
+  HANDOFF_TEST=1 TEST_CODEC=$codec NEXT_READAHEAD=0 npm run test:ui
+  HANDOFF_TEST=1 TEST_CODEC=$codec NEXT_DECODE=0 npm run test:ui
+  HANDOFF_TEST=1 TEST_CODEC=$codec npm run test:ui
+done
+HANDOFF_TEST=1 TEST_CODEC=hevc HANDOFF_FAULTS=1 npm run test:ui
+```
+
+`picture` 记录 ended 到浏览器观察到新画面的毫秒数。`sound` 记录切点附近 Web Audio 采样中最长的低于阈值的区间，忽略 2 毫秒以下波动。测试将两块媒体元素分声道采集以检测重叠，只在测试页面运行，不采集麦克风或扬声器。显示输出受浏览器调度影响。观察已就绪时画面 100 毫秒、静音 50 毫秒的目标，并检查播放路径、范围复用、全屏、控制条、提示和黑帧。故障用例另测暂停、拖动、画质变更、快速跳集、授权慢或失效、确认延迟、退出释放。

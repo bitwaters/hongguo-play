@@ -72,9 +72,10 @@ async function segment(file, pages, t, n, signal) {
   }
 }
 
-export async function attachNative(v, url, signal, report) {
+export { preload } from "./source.mjs";
+export async function attachNative(v, url, signal, report, seed, stage) {
   signal.throwIfAborted();
-  const pages = new MediaPages(url, signal),
+  const pages = new MediaPages(url, signal, seed, stage),
     options = { signal };
   let source,
     objectURL,
@@ -181,6 +182,7 @@ export async function attachNative(v, url, signal, report) {
         n < t.starts.length && (n === first || t.starts[n] < time + 6);
         n++
       ) {
+        if (v.dataset?.standby && n > first) break;
         if (t.loaded.has(n)) continue;
         t.busy = true;
         segment(file, pages, t, n, signal)
@@ -224,6 +226,7 @@ export async function attachNative(v, url, signal, report) {
     },
     { once: true, signal },
   );
+  v.addEventListener("activated", update, options);
   v.addEventListener("timeupdate", update, options);
   v.addEventListener("seeking", update, options);
   v.src = objectURL = URL.createObjectURL(source);

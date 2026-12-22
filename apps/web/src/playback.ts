@@ -11,18 +11,14 @@ import type {
 import { side } from "../../../packages/contracts/index.ts";
 import { api, ApiError, claim, library, prefs, save, type Owner } from "./data";
 
-function playerAsset(name: "native" | "player") {
-  const version = document.querySelector<HTMLMetaElement>(
-    'meta[name="player-version"]',
-  )?.content;
-  return (
-    "/hevc/" +
-    (version && /^[a-f0-9]{20}$/.test(version) ? version + "/" : "") +
-    name +
-    ".mjs"
-  );
-}
-
+import {
+  Standby,
+  playerAsset,
+  type Offer,
+  type Stage,
+  type Measurement,
+  type Deck,
+} from "./standby";
 export function capabilities(v: HTMLVideoElement, samples: number[]): Ability {
   const can = (codec: string) =>
     !!v.canPlayType('video/mp4; codecs="' + codec + '"');
@@ -50,12 +46,6 @@ export function capabilities(v: HTMLVideoElement, samples: number[]): Ability {
     samples,
   };
 }
-type Stage = "workerMs" | "rangeMs" | "indexMs" | "decoderMs" | "audioMs";
-type Measurement =
-  | { type: "stage"; name: Stage }
-  | { type: "frame"; pts: number; missed: number }
-  | { type: "progress" }
-  | { type: "rate"; bps: number };
 type Software = (
   video: HTMLVideoElement,
   canvas: HTMLCanvasElement,
@@ -65,6 +55,7 @@ type Software = (
   url: string,
   native: () => void,
   measure: (data: Measurement) => void,
+  seed?: unknown,
 ) => () => void;
 
 export function engine(
@@ -72,6 +63,7 @@ export function engine(
   canvas: Ref<HTMLCanvasElement | undefined>,
   next: (e: Episode) => void,
   seasonEnd?: () => void,
+  spare?: () => Deck | undefined,
 ) {
   const status = ref("正在准备本集"),
     failure = ref(""),
@@ -101,6 +93,10 @@ export function engine(
     wants = true;
   let locating = false,
     seekSerial = 0;
+  let offer: Offer | undefined, standby: Standby | undefined;
+  let transition = "",
+    handoff = "",
+    acknowledgment: Promise<Playback> | undefined;
   let warm = "",
     warmFor = "",
     nextWarm = new NextEpisodeWarmup(),
@@ -246,7 +242,12 @@ export function engine(
       ended || !!video.value?.ended,
     );
   }
+  function discard() {
+    standby?.dispose();
+    standby = offer = undefined;
+  }
   function unWarm() {
+    discard();
     warmRev++;
     if (warm) drop("prewarm/" + warm);
     warm = warmFor = "";
@@ -274,6 +275,35 @@ export function engine(
       if (nextWarm.active) unWarm();
       return;
     }
+    if (
+      offer &&
+      !standby &&
+      offer.previous === pb.sessionId &&
+      v.readyState >= 3 &&
+      (v.duration - v.currentTime) / v.playbackRate <= 4 &&
+      buffer.value - v.currentTime >=
+        Math.min(1.5, v.duration - v.currentTime - 0.1)
+    ) {
+      const soft =
+        offer.preview.track.codec === "hevc" &&
+        (wasSoft || !offer.ability.hevc) &&
+        offer.ability.soft;
+      const native =
+        offer.preview.track.codec === "h264" &&
+        !!window.MediaSource &&
+        typeof v.requestVideoFrameCallback === "function";
+      if ((!soft && !native) || (v as any).webkitDisplayingFullscreen) return;
+      const q = v.getVideoPlaybackQuality?.();
+      const lost = wasSoft ? missed : q?.droppedVideoFrames || 0;
+      const total = wasSoft ? displayed + missed : q?.totalVideoFrames || 0;
+      const decode =
+        offer.decode &&
+        (navigator.hardwareConcurrency || 4) >= 4 &&
+        ((navigator as any).deviceMemory || 4) >= 4 &&
+        (total < 30 || lost / total < 0.1);
+      standby = new Standby(offer, soft, decode ? spare?.() : undefined);
+      void standby.prepare();
+    }
     // The lead window decides when to start, not when to revoke. At the
     // last timeupdate currentTime can already equal duration before ended.
     if (
@@ -292,17 +322,42 @@ export function engine(
       return;
     const key = ++warmRev;
     try {
-      const r = await api<{ id?: string }>("prewarm", "POST", {
+      const ability = capabilities(v, [...samples]);
+      const quality = settings.value.quality;
+      const r = await api<{
+        id?: string;
+        preview?: Playback;
+        decode?: boolean;
+      }>("prewarm", "POST", {
+        preview: true,
         sessionId: pb.sessionId,
         episodeId: ep.id,
-        quality: settings.value.quality,
-        ability: capabilities(v, samples),
+        quality,
+        ability,
       });
       if (!r.id) return;
-      if (key !== warmRev || !live || session.value !== pb)
+      if (
+        key !== warmRev ||
+        !live ||
+        session.value !== pb ||
+        !settings.value.auto ||
+        document.hidden
+      )
         return drop("prewarm/" + r.id);
       warm = r.id;
       warmFor = ep.id;
+      if (r.preview && r.preview.sessionId === r.id) {
+        offer = {
+          preview: r.preview,
+          decode: !!r.decode,
+          previous: pb.sessionId,
+          episodeId: ep.id,
+          quality,
+          ability,
+          at: performance.now(),
+        };
+        void prefetch();
+      }
     } catch {
       /* optional warm-up never interrupts the current session */
     }
@@ -318,6 +373,8 @@ export function engine(
         v.cancelVideoFrameCallback(frameCallback);
       frameCallback = 0;
       v.pause();
+      delete v.dataset.standby;
+      v.muted = false;
       v.removeAttribute("src");
       v.load();
     }
@@ -370,8 +427,12 @@ export function engine(
         report.first = report.retries === 0;
       }
       const current = url();
-      if (current)
-        void api(current + "/measurement", "POST", {
+      if (current) {
+        const at = intentAt,
+          gate = acknowledgment;
+        const body = {
+          transition,
+          handoff,
           ms: Math.round(lastMove - intentAt),
           ...stages,
           ...(clickAt !== undefined &&
@@ -381,7 +442,29 @@ export function engine(
             }),
           recovered: !report.first,
           path: wasSoft ? "hevc.js" : "native",
-        }).catch(() => {});
+        };
+        const post = (visibleMs?: number, ackMs?: number) =>
+          api(current + "/measurement", "POST", {
+            ...body,
+            visibleMs,
+            ackMs,
+          }).catch(() => {});
+        if (!gate) void post();
+        else {
+          const rendered = new Promise<number>((resolve) =>
+            requestAnimationFrame(() =>
+              resolve(Math.round(performance.now() - at)),
+            ),
+          );
+          void gate.then(
+            () => {
+              const ackMs = Math.round(performance.now() - at);
+              return rendered.then((ms) => post(ms, ackMs));
+            },
+            () => {},
+          );
+        }
+      }
     }
     if (!v.paused && !v.seeking) {
       status.value = "";
@@ -389,11 +472,17 @@ export function engine(
       preparing = false;
     }
   }
-  function selectPath(p: Playback, soft: boolean) {
-    clearMedia();
+  function selectPath(
+    p: Playback,
+    soft: boolean,
+    prepared?: Standby,
+    seed?: unknown,
+    muted = false,
+  ) {
+    if (!prepared) clearMedia();
     const id = order,
       v = video.value!,
-      ctrl = (media = new AbortController()),
+      ctrl = (media = prepared?.ctrl ?? new AbortController()),
       opts = { signal: ctrl.signal };
     wasSoft = soft;
     const valid = () => live && id === order && !ctrl.signal.aborted;
@@ -451,7 +540,7 @@ export function engine(
           v.buffered.end(i) >= v.currentTime
         )
           buffer.value = v.buffered.end(i);
-      if (!v.ended && !v.seeking) void prefetch();
+      if (!v.ended && !v.seeking && !acknowledgment) void prefetch();
     });
     event("pause", () => {
       finishWait();
@@ -523,6 +612,61 @@ export function engine(
     event("error", () => {
       if (valid()) void recover(!soft && [3, 4].includes(v.error?.code || 0));
     });
+    const callbacks = {
+      status: (label: string) => {
+        if (!valid()) return;
+        if (label.includes("点击") || label.includes("播放按钮")) {
+          wants = false;
+          label = "点击继续播放";
+        }
+        status.value = label;
+      },
+      fail: (message: string, network?: { http: number; retry: number }) => {
+        if (valid())
+          void recover(
+            false,
+            message,
+            network &&
+              new ApiError(network.http, message, "MEDIA", network.retry),
+          );
+      },
+      measure: (data: Measurement) => {
+        if (!valid()) return;
+        if (data.type === "stage") {
+          stages[data.name] ??= Math.round(performance.now() - intentAt);
+          return;
+        }
+        if (data.type === "frame") {
+          displayed++;
+          missed += data.missed;
+          handleFrame();
+        } else {
+          lastPage = performance.now();
+          if (data.type === "progress") return;
+          samples.push(data.bps);
+          if (samples.length > 3) samples.shift();
+        }
+      },
+    };
+    if (prepared) {
+      prepared.callbacks = callbacks;
+      stopSoftware = prepared.stop;
+      duration.value = v.duration;
+      buffer.value = v.buffered.end(0);
+      v.muted = muted;
+      status.value = "";
+      playing.value = true;
+      handleFrame();
+      void v.play().catch((err) => {
+        if (!valid() || err.name === "AbortError") return;
+        playing.value = false;
+        if (err.name === "NotAllowedError") {
+          status.value = "点击继续播放";
+          wants = false;
+        } else void recover(!soft);
+      });
+      return;
+    }
     if (!soft) {
       if (typeof v.requestVideoFrameCallback === "function")
         frameCallback = v.requestVideoFrameCallback(() => {
@@ -575,7 +719,14 @@ export function engine(
             (mod) => {
               if (!valid()) return;
               return mod
-                .attachNative(v, p.path, ctrl.signal, onNativeError)
+                .attachNative(
+                  v,
+                  p.path,
+                  ctrl.signal,
+                  onNativeError,
+                  seed,
+                  (name: Stage) => callbacks.measure({ type: "stage", name }),
+                )
                 .then(playNative, onNativeError);
             },
             () => playNative(),
@@ -592,42 +743,12 @@ export function engine(
           v,
           canvas.value!,
           wants,
-          (label) => {
-            if (!valid()) return;
-            if (label.includes("点击") || label.includes("播放按钮")) {
-              wants = false;
-              label = "点击继续播放";
-            }
-            status.value = label;
-          },
-          (message, network) => {
-            if (valid())
-              void recover(
-                false,
-                message,
-                network &&
-                  new ApiError(network.http, message, "MEDIA", network.retry),
-              );
-          },
+          callbacks.status,
+          callbacks.fail,
           p.path,
           () => fail("当前片源不支持软解"),
-          (data) => {
-            if (!valid()) return;
-            if (data.type === "stage") {
-              stages[data.name] ??= Math.round(performance.now() - intentAt);
-              return;
-            }
-            if (data.type === "frame") {
-              displayed++;
-              missed += data.missed;
-              handleFrame();
-            } else {
-              lastPage = performance.now();
-              if (data.type === "progress") return;
-              samples.push(data.bps);
-              if (samples.length > 3) samples.shift();
-            }
-          },
+          callbacks.measure,
+          seed,
         );
       })
       .catch(() => {
@@ -925,7 +1046,7 @@ export function engine(
     }
     void connect();
   }
-  async function connect() {
+  async function connect(muted = false): Promise<void> {
     const id = order,
       signal = task.signal,
       ep = active.value!,
@@ -937,6 +1058,38 @@ export function engine(
     buffer.value = 0;
     lastMove = performance.now();
     const use = warmFor === ep.id ? warm : undefined;
+    const candidate =
+      use &&
+      !seekTarget &&
+      offer?.quality === selected &&
+      offer.previous === previous &&
+      !(v as any).webkitDisplayingFullscreen
+        ? standby
+        : undefined;
+    const prepared = candidate?.ready() ? candidate : undefined;
+    const seed = candidate?.seed;
+    const timing =
+      use && offer
+        ? {
+            warmLeadMs: Math.round(performance.now() - offer.at),
+            ...(candidate && {
+              previewLeadMs: Math.round(performance.now() - candidate.start),
+              ...candidate.times,
+            }),
+          }
+        : {};
+    handoff = prepared
+      ? "ready"
+      : seed
+        ? "bytes"
+        : use
+          ? seekTarget
+            ? "resume"
+            : candidate?.reason || "server"
+          : "";
+    acknowledgment = undefined;
+    if (prepared) standby = undefined;
+    discard();
     if (!use) unWarm();
     else {
       warm = "";
@@ -958,32 +1111,76 @@ export function engine(
         if (id === order && !signal.aborted)
           status.value = "连接时间较长，可手动重试";
       }, 8000);
-      stages = { requestMs: Math.round(performance.now() - intentAt) };
-      const p = await api<Playback>(
-        "playbacks",
-        "POST",
-        {
-          seriesId: current.meta.id,
-          intent: intent || undefined,
-          episodeId: ep.id,
-          quality: selected,
-          ability: supported,
-          previous,
-          prewarmId: use,
-          retryCount: retries || undefined,
-        },
-        AbortSignal.any([signal, deadline]),
-      )
-        .catch((e) => {
-          if (deadline.aborted && !signal.aborted)
-            throw new ApiError(
-              504,
-              "建立播放会话超时，请重试",
-              "SESSION_TIMEOUT",
-            );
-          throw e;
-        })
-        .finally(() => window.clearTimeout(slow));
+      stages = {
+        ...timing,
+        requestMs: Math.round(performance.now() - intentAt),
+      };
+      const requestedQuality = selected;
+      const open = () =>
+        api<Playback>(
+          "playbacks",
+          "POST",
+          {
+            seriesId: current.meta.id,
+            intent: intent || undefined,
+            episodeId: ep.id,
+            quality: requestedQuality,
+            ability: supported,
+            previous,
+            prewarmId: use,
+            activate: prepared ? true : undefined,
+            retryCount: retries || undefined,
+          },
+          AbortSignal.any([signal, deadline]),
+        )
+          .catch((e) => {
+            if (deadline.aborted && !signal.aborted)
+              throw new ApiError(
+                504,
+                "建立播放会话超时，请重试",
+                "SESSION_TIMEOUT",
+              );
+            throw e;
+          })
+          .finally(() => window.clearTimeout(slow));
+      // authorize() already checked the episode, track and version. The ack
+      // only converts this short lease to the normal renewable session.
+      const opening = open().catch((e) => {
+        if (
+          prepared &&
+          !signal.aborted &&
+          !deadline.aborted &&
+          (!(e instanceof ApiError) || e.status >= 500)
+        )
+          return open();
+        throw e;
+      });
+      if (prepared) {
+        // A rapid skip or page exit can cancel the acknowledgement on either
+        // side of the server's atomic swap. Close whichever lease survived.
+        const abandon = () => {
+          if (acknowledgment !== opening) return;
+          acknowledgment = undefined;
+          drop("playbacks/" + previous);
+          drop("playbacks/" + use);
+          if (session.value?.sessionId === use) session.value = undefined;
+        };
+        signal.addEventListener("abort", abandon, { once: true });
+        const detach = () => signal.removeEventListener("abort", abandon);
+        void opening.then(detach, detach);
+        acknowledgment = opening;
+        const preview = prepared.offer.preview;
+        session.value = preview;
+        chosen = side(preview.track);
+        displayed = missed = 0;
+        monitor = new DownshiftMonitor();
+        prepared.deck!.show();
+        Object.assign(stages, {
+          swapMs: Math.round(performance.now() - intentAt),
+        });
+        selectPath(preview, prepared.soft, prepared, undefined, muted);
+      }
+      const p = await opening;
       if (id !== order) {
         drop(activePath(p));
         return;
@@ -992,6 +1189,15 @@ export function engine(
       session.value = p;
       rev = 0;
       preparing = false;
+      if (prepared) {
+        acknowledgment = undefined;
+        if (!prepared.ctrl.signal.aborted) {
+          const el = prepared.deck!.video;
+          delete el.dataset.standby;
+          el.dispatchEvent(new Event("activated"));
+        }
+        return;
+      }
       chosen = side(p.track);
       if (selected && chosen !== selected)
         status.value = "本集缺少指定画质，已改用自动";
@@ -1009,9 +1215,23 @@ export function engine(
         session.value?.sessionId !== p.sessionId
       )
         return;
-      selectPath(p, soft);
+      selectPath(p, soft, undefined, p.sessionId === use ? seed : undefined);
     } catch (e) {
       if (signal.aborted) return;
+      if (prepared) {
+        acknowledgment = undefined;
+        clearMedia();
+        drop("prewarm/" + use);
+        drop(activePath(prepared.offer.preview));
+        if (previous) drop("playbacks/" + previous);
+        session.value = undefined;
+        if (accessLost(e)) return fail(authMessage);
+        if (e instanceof ApiError && (e.status === 404 || e.status === 410)) {
+          seekTarget = lastValid;
+          status.value = "正在准备本集";
+          return await connect();
+        }
+      }
       if (e instanceof ApiError && e.status === 404 && previous) {
         const known = await api<{ instance: string }>("instance").catch(
           () => null,
@@ -1162,7 +1382,9 @@ export function engine(
     click?: number,
   ) {
     if (!video.value) return;
+    const muted = video.value.muted;
     if (live) write();
+    transition = auto ? "auto" : "manual";
     beginIntent(click);
     transaction();
     const id = order;
@@ -1214,7 +1436,7 @@ export function engine(
       if (playing.value) write();
     }, 5000);
     watchdog = window.setInterval(tick, 1000);
-    await connect();
+    await connect(muted);
   }
   async function quality(value: number, auto = false) {
     if (!auto) {

@@ -24,13 +24,14 @@ function compileDecoder() {
   return compiled;
 }
 
-export function startSoftwareVideo(video, canvas, resume, status, fail, url, native, measure = () => {}) {
+export function startSoftwareVideo(video, canvas, resume, status, fail, url, native, measure = () => {}, seed) {
   const ctx = canvas.getContext('2d', { alpha: false });
   if (!ctx) throw Error('浏览器不支持 Canvas');
   const worker = new Worker(new URL('./worker.mjs', import.meta.url), { type: 'module' });
   const controller = new AbortController();
   const options = { signal: controller.signal };
   const queue = [];
+  let decoded = 0;
   let ready = false, done = false, waiting = true, stopped = false;
   let appendAudio;
   let converting = false, staging, pixels, surface;
@@ -87,7 +88,7 @@ export function startSoftwareVideo(video, canvas, resume, status, fail, url, nat
     done = false;
     lastEnd = -1;
     release();
-    worker.postMessage({ type: 'seek', epoch, target: Math.round(video.currentTime * 1e6), credit: CAPACITY });
+    worker.postMessage({ type: 'seek', epoch, target: Math.round(video.currentTime * 1e6), credit: video.dataset?.standby ? START_FRAMES : CAPACITY });
   }
 
   // Chromium can retain a distinct RGB surface for every drawImage(VideoFrame).
@@ -187,6 +188,12 @@ export function startSoftwareVideo(video, canvas, resume, status, fail, url, nat
   }, options);
   video.addEventListener('loadeddata', () => measure({type:'stage',name:'audioMs'}), options);
   video.addEventListener('seeking', seek, options);
+  // While paused on the prepared frame only five queued frames are
+  // needed. Restore the normal playback window after the handoff.
+  if (video.dataset?.standby) video.addEventListener('activated', () => {
+    if (!stopped && CAPACITY > START_FRAMES)
+      worker.postMessage({type:'credit', epoch, count:CAPACITY - START_FRAMES});
+  }, {signal:controller.signal,once:true});
   video.addEventListener('play', () => {
     if (waiting) { resume = true; video.pause(); }
     else status('');
@@ -225,6 +232,9 @@ export function startSoftwareVideo(video, canvas, resume, status, fail, url, nat
         frame.displayHeight = frame.height;
       }
       queue.push(frame);
+      decoded++;
+      if (decoded === 1 || decoded === START_FRAMES)
+        measure({type:'stage',name:decoded === 1 ? 'firstDecodedMs' : 'fifthDecodedMs'});
     }
     if (data.type === 'end') {
       done = true;
@@ -232,7 +242,7 @@ export function startSoftwareVideo(video, canvas, resume, status, fail, url, nat
     }
   };
   const parallel = typeof __PARALLEL_DECODER__ !== 'undefined' && __PARALLEL_DECODER__;
-  worker.postMessage({ type: 'open', parallel, url: url || video.currentSrc || video.src });
+  worker.postMessage({ type: 'open', parallel, seed, url: url || video.currentSrc || video.src });
   if (parallel) {
     compileDecoder().then(module => {
       if (!stopped) worker.postMessage({ type: 'module', module });

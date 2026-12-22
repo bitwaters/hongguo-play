@@ -43,6 +43,7 @@ export type Session = {
   rev: number;
   failure: Failure | null;
   warm?: string;
+  activatedFrom?: string;
   tracks: Playback["tracks"];
   seq: number;
   latest: number;
@@ -51,6 +52,9 @@ type Warm = {
   id: string;
   parent: Session;
   nextEpisode: boolean;
+  preview?: Session;
+  quality?: number;
+  authorizedUntil?: number;
   job: Job;
   ep: string;
   expires: number;
@@ -60,6 +64,9 @@ export class Sessions {
   active = new Map<string, Session>();
   readonly warmStats = {
     requested: 0,
+    authorized: 0,
+    activated: 0,
+    previewBytes: 0,
     ready: 0,
     failed: 0,
     adopted: 0,
@@ -121,6 +128,7 @@ export class Sessions {
     const w = this.warming.get(id);
     if (!w) return;
     if (owner && owner !== w.parent.owner) throw unavailable();
+    w.preview?.stop.abort();
     this.store.detach(w.job, true);
     this.warming.delete(id);
     w.parent.warm = undefined;
@@ -297,6 +305,98 @@ export class Sessions {
     }
     return { media, tracks };
   }
+  // A preview is deliberately absent from active. It cannot renew a lease,
+  // count as a presentation, or start its own chain of speculative sessions.
+  preview(owner: string, id: string) {
+    const w = this.warming.get(id);
+    if (
+      !w?.preview ||
+      w.parent.owner !== owner ||
+      w.parent.warm !== id ||
+      w.expires <= Date.now() ||
+      w.parent.expires <= Date.now() ||
+      w.parent.stop.signal.aborted ||
+      w.job.failure ||
+      w.job.abort.signal.aborted ||
+      this.store.pressure
+    )
+      throw unavailable();
+    return w.preview;
+  }
+  async authorize(owner: string, id: string, input: any) {
+    if (process.env.NEXT_DECODE === "0") throw unavailable();
+    const s = this.preview(owner, id);
+    const w = this.warming.get(id)!;
+    if (
+      input.previous !== w.parent.id ||
+      input.quality !== w.quality ||
+      !w.job.reader ||
+      input.episodeId !== w.ep
+    )
+      throw unavailable();
+    // Recheck the right to play and the *exact* representation after decoding.
+    // A stale or reselected track must never surface on the standby element.
+    const { media, tracks } = await this.select(
+      s.show,
+      s.ep,
+      input.ability,
+      input.quality,
+    );
+    const t = s.job.media.track;
+    if (
+      this.preview(owner, id) !== s ||
+      media.track.trackId !== t.trackId ||
+      media.track.resourceVersion !== t.resourceVersion ||
+      (w.quality && side(t) !== w.quality)
+    )
+      throw unavailable();
+    s.tracks = tracks;
+    if (!w.authorizedUntil) this.warmStats.authorized++;
+    w.authorizedUntil = Math.min(w.expires, Date.now() + 5500);
+    return { validMs: w.authorizedUntil - Date.now() };
+  }
+  private activate(
+    owner: string,
+    input: any,
+    request: string,
+    allowed: () => boolean,
+  ) {
+    const { prewarmId: id, previous, seriesId, episodeId, quality } = input;
+    const ack = this.active.get(id);
+    if (!allowed()) throw new Fault(403, "CLOSED", "本次请求已取消");
+    if (
+      ack &&
+      previous &&
+      ack.activatedFrom === previous &&
+      ack.show === seriesId &&
+      ack.ep === episodeId
+    )
+      return this.view(this.lookup(owner, id, true));
+    const s = this.preview(owner, id);
+    const w = this.warming.get(id)!;
+    if (
+      !w.authorizedUntil ||
+      w.authorizedUntil <= Date.now() ||
+      w.parent.id !== previous ||
+      s.show !== seriesId ||
+      s.ep !== episodeId ||
+      quality !== w.quality
+    )
+      throw unavailable();
+    // No await between validating the pair and exchanging the single slot.
+    this.store.adopt(s.job);
+    s.activatedFrom = previous;
+    s.state = "ready";
+    s.expires = Date.now() + this.lease;
+    s.request = request;
+    this.active.set(id, s);
+    w.preview = undefined;
+    this.drop(id);
+    this.release(w.parent);
+    this.warmStats.adopted++;
+    this.warmStats.activated++;
+    return this.view(s);
+  }
   async start(
     owner: string,
     input: any,
@@ -314,6 +414,8 @@ export class Sessions {
     if (!Number.isSafeInteger(retryCount) || retryCount < 0 || retryCount > 2)
       throw bad();
     this.sweep();
+    if (input.activate === true)
+      return this.activate(owner, input, request, allowed);
     const warm: Warm | undefined = prewarmId
       ? this.warming.get(prewarmId)
       : undefined;
@@ -396,7 +498,7 @@ export class Sessions {
       }
       const s: Session = {
         times,
-        id: randomUUID(),
+        id: warm?.preview && warm.job === job ? warm.id : randomUUID(),
         request,
         waiting: 0,
         owner,
@@ -446,7 +548,15 @@ export class Sessions {
         this.release(s, "failed");
       }
   }
-  async prewarm(owner: string, input: any) {
+  async prewarm(
+    owner: string,
+    input: any,
+  ): Promise<{
+    id?: string;
+    state: string;
+    preview?: Playback;
+    decode?: boolean;
+  }> {
     const s = this.lookup(owner, input.sessionId, true);
     const downshift = input.downshift === true;
     if (
@@ -481,7 +591,7 @@ export class Sessions {
       )
         throw bad();
     }
-    const { media } = await this.select(
+    const { media, tracks } = await this.select(
       s.show,
       input.episodeId,
       input.ability,
@@ -523,13 +633,41 @@ export class Sessions {
     const cached = disposition === "resident" || disposition === "disk";
     const id = randomUUID();
     s.warm = id;
+    const expires = Math.min(s.expires, Date.now() + 30000);
+    const preview: Session | undefined =
+      !downshift &&
+      input.preview === true &&
+      process.env.NEXT_READAHEAD !== "0" &&
+      (!input.quality || side(media.track) === input.quality)
+        ? {
+            id,
+            owner,
+            show: s.show,
+            ep: input.episodeId,
+            job,
+            tracks,
+            disposition,
+            expires,
+            times: {},
+            request: job.request,
+            waiting: 0,
+            state: "preparing",
+            stop: new AbortController(),
+            rev: 1,
+            seq: 0,
+            latest: 0,
+            failure: null,
+          }
+        : undefined;
     this.warming.set(id, {
+      preview,
+      quality: input.quality,
       id,
       job,
       ep: input.episodeId,
       parent: s,
       nextEpisode: !downshift,
-      expires: Math.min(s.expires, Date.now() + 30000),
+      expires,
     });
     if (!downshift) {
       this.warmStats.requested++;
@@ -571,6 +709,13 @@ export class Sessions {
         return { state: "skipped" };
       }
     }
-    return { id, state: cached ? "cached" : "preparing" };
+    return {
+      id,
+      state: cached ? "cached" : "preparing",
+      ...(preview && {
+        preview: this.view(preview),
+        decode: process.env.NEXT_DECODE !== "0",
+      }),
+    };
   }
 }
