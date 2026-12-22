@@ -18,6 +18,15 @@ jobs:
         with:
           node-version: '24'
       - run: npm ci && npm run check && npm run build && npm test
+      - name: Smoke test the built web player
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update && sudo apt-get install -y ffmpeg
+          fi
+          python3 -m venv "$RUNNER_TEMP/hg-ui"
+          source "$RUNNER_TEMP/hg-ui/bin/activate"
+          python3 -m pip install playwright==1.62.0
+          CHROME_BIN="$(command -v google-chrome)" npm run test:ui
       - run: python3 -B -m unittest discover -s ops/origin
       - run: bash ops/check-compose.sh
       - name: Check release version

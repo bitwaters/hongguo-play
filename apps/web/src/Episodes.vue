@@ -7,8 +7,9 @@ const props = defineProps<{
   data: Details;
   current?: string;
   side?: boolean;
+  preview?: boolean;
 }>();
-const emit = defineEmits<{ choose: [ep: Episode] }>();
+const emit = defineEmits<{ choose: [ep: Episode]; returnCurrent: [] }>();
 const reverse = ref(false),
   group = ref(0),
   grid = ref<HTMLElement>();
@@ -16,7 +17,7 @@ const sections = computed(() => {
   const eps = props.data.episodes;
   const groups = [];
   for (let n = 0; n < eps.length; n += 40) groups.push(eps.slice(n, n + 40));
-  return groups;
+  return reverse.value ? groups.reverse() : groups;
 });
 const visible = computed(() => {
   const rows = sections.value[group.value] || [];
@@ -27,6 +28,7 @@ function locate(focus = false) {
     0,
     sections.value.findIndex((eps) => eps.some((e) => e.id === props.current)),
   );
+  revealGroup();
   if (focus)
     nextTick(() =>
       grid.value?.querySelector<HTMLButtonElement>(".chosen")?.focus(),
@@ -37,6 +39,22 @@ watch(
   () => locate(),
   { immediate: true },
 );
+function revealGroup() {
+  nextTick(() => {
+    const row = grid.value?.parentElement?.querySelector(".groups-inner"),
+      b = row?.querySelector<HTMLElement>(".on");
+    if (row && b)
+      row.scrollLeft +=
+        b.getBoundingClientRect().left -
+        row.getBoundingClientRect().left -
+        (row.clientWidth - b.offsetWidth) / 2;
+  });
+}
+function changeOrder() {
+  reverse.value = !reverse.value;
+  group.value = 0;
+  revealGroup();
+}
 const marks = computed(() => library.value.progress[props.data.meta.id] || {});
 </script>
 <template>
@@ -52,7 +70,7 @@ const marks = computed(() => library.value.progress[props.data.meta.id] || {});
           {{ eps[0].index }} – {{ eps.at(-1)?.index }}
         </button>
       </div>
-      <button class="order" @click="reverse = !reverse">
+      <button class="order" @click="changeOrder">
         <ArrowDownUp :size="16" />{{ reverse ? "倒序" : "正序" }}
       </button>
     </div>
@@ -84,9 +102,10 @@ const marks = computed(() => library.value.progress[props.data.meta.id] || {});
       </button>
     </div>
     <div v-if="side" class="legend">
-      <small>━　已看　 <b>━</b>　正在看</small
-      ><button @click="locate(true)">
-        <LocateFixed :size="16" />定位当前集
+      <small
+        >━　已看 <template v-if="!preview">　<b>━</b>　正在看</template></small
+      ><button @click="preview ? emit('returnCurrent') : locate(true)">
+        <LocateFixed :size="16" />{{ preview ? "回到播放集" : "定位当前集" }}
       </button>
     </div>
   </div>

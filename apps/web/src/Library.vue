@@ -3,6 +3,7 @@ import {
   computed,
   ref,
   shallowRef,
+  shallowReactive,
   onActivated,
   onDeactivated,
   onBeforeUnmount,
@@ -11,7 +12,6 @@ import {
 } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import {
-  Search,
   History,
   Heart,
   Play,
@@ -50,6 +50,8 @@ import type {
 import { genres, type Genre } from "../../../packages/contracts/index.ts";
 import { useFront, useSeasons } from "./discovery";
 import Episodes from "./Episodes.vue";
+import SearchBox from "./SearchBox.vue";
+import CatalogFilters from "./CatalogFilters.vue";
 import Rail from "./Rail.vue";
 const route = useRoute(),
   router = useRouter();
@@ -61,10 +63,18 @@ const path = route.path,
   past = path === "/history",
   rank = path === "/rank",
   search = path === "/search";
-const params = { ...route.query } as Record<string, string>;
-const keyword = ref(params.q || ""),
-  historyOpen = ref(false),
-  focusInput = ref<HTMLInputElement>(),
+const params = shallowReactive({ ...route.query } as Record<string, string>);
+watch(
+  () => route.fullPath,
+  () => {
+    if (search && route.path === path && route.query.q === params.q) {
+      for (const k of Object.keys(params))
+        if (!(k in route.query)) delete params[k];
+      Object.assign(params, route.query);
+    }
+  },
+);
+const historyOpen = ref(false),
   stuck = ref(false),
   expanded = ref(false);
 const {
@@ -146,9 +156,6 @@ const nav = [
   ["/browse", "分类"],
   ["/rank", "排行榜"],
 ];
-const boardTitle = computed(() =>
-  board === "new" ? "新剧榜" : board === "collect" ? "收藏榜" : "热播榜",
-);
 const details = computed(() =>
   meta.value && episodes.value
     ? { meta: meta.value, episodes: episodes.value }
@@ -168,7 +175,7 @@ const tab = computed(() =>
   home
     ? "首页"
     : rank
-      ? genres[genre || "short_play"] + " · " + boardTitle.value
+      ? "排行榜"
       : past
         ? "观看历史"
         : saved
@@ -198,11 +205,18 @@ const searchList = computed(() => {
   return data;
 });
 const heat = computed(() =>
-  home && featured.value
-    ? (featured.value.genre ? genres[featured.value.genre] + " · " : "") +
-      "今日精选"
-    : "",
+  home && featured.value?.genre ? genres[featured.value.genre] : "",
 );
+const currentEpisode = computed(() => {
+  if (!details.value) return;
+  if (
+    params.episode &&
+    details.value.episodes.some((e) => e.id === params.episode)
+  )
+    return params.episode;
+  const last = library.value.recent[id];
+  return last && !last.ended ? last.episode.id : undefined;
+});
 const byDate = computed(() => {
   const dates = new Map<string, typeof log.value>();
   const mid = new Date();
@@ -232,38 +246,88 @@ function onScroll() {
   stuck.value = scrollY > 25;
   historyOpen.value = false;
 }
-let refreshSeq = 0;
+// Only visible history and resume cards should compete with playback for directory work.
+const content = ref<HTMLElement>();
+const visibleRows = new Set<HTMLElement>();
+const checked = new Set<string>();
+let refreshing = false,
+  generation = 0;
+const visibility =
+  home || past
+    ? new IntersectionObserver((entries) => {
+        for (const e of entries) {
+          const row = e.target as HTMLElement;
+          if (e.isIntersecting) visibleRows.add(row);
+          else visibleRows.delete(row);
+        }
+        void refreshHistory();
+      })
+    : undefined;
+function observeRows() {
+  visibility?.disconnect();
+  visibleRows.clear();
+  if (active && visibility)
+    content.value
+      ?.querySelectorAll<HTMLElement>("[data-progress-id]")
+      .forEach((row) => visibility.observe(row));
+}
+watch(
+  () =>
+    home
+      ? continued.value.map((x) => x.id).join(",")
+      : past
+        ? byDate.value
+            .flatMap(([, rows]) => rows.map((x) => x.meta.id))
+            .join(",")
+        : "",
+  observeRows,
+  { flush: "post" },
+);
 async function refreshHistory() {
-  const generation = ++refreshSeq;
-  const playback = openSeq;
-  const ids = [
-    ...new Set([
-      ...log.value.slice(0, 8).map((x) => x.meta.id),
-      ...favorites.value.slice(0, 6).map((x) => x.id),
-    ]),
-  ];
-  for (const key of ids) {
-    // Yield to a click and stop speculative work on a rate limit.
-    await new Promise((resolve) => setTimeout(resolve, 180));
-    if (
-      !active ||
-      generation !== refreshSeq ||
-      playback !== openSeq ||
-      document.hidden
-    )
-      return;
-    try {
-      const result = await info(key);
-      if (!active || generation !== refreshSeq || playback !== openSeq) return;
-      lookup.value[key] = result;
-    } catch (e) {
+  if (!active || refreshing || document.hidden) return;
+  const playback = openSeq,
+    turn = generation;
+  refreshing = true;
+  try {
+    while (
+      active &&
+      turn === generation &&
+      playback === openSeq &&
+      !document.hidden
+    ) {
+      const key = Array.from(visibleRows, (row) => row.dataset.progressId).find(
+        (id) => id && !checked.has(id),
+      );
+      if (!key) break;
+      await new Promise((resolve) => setTimeout(resolve, 180));
       if (
-        e instanceof ApiError &&
-        (e.retry || e.status === 429 || e.status === 403)
+        !active ||
+        turn !== generation ||
+        playback !== openSeq ||
+        document.hidden
       )
-        return;
-      /* keep local history when offline */
+        break;
+      if (
+        !Array.from(visibleRows).some((row) => row.dataset.progressId === key)
+      )
+        continue;
+      checked.add(key);
+      try {
+        const result = await info(key);
+        if (active && turn === generation && playback === openSeq)
+          lookup.value[key] = result;
+      } catch (e) {
+        if (
+          e instanceof ApiError &&
+          (e.retry || e.status === 429 || e.status === 403)
+        ) {
+          visibility?.disconnect();
+          break;
+        }
+      }
     }
+  } finally {
+    if (turn === generation) refreshing = false;
   }
 }
 async function load() {
@@ -279,11 +343,18 @@ async function load() {
       meta.value = current.meta;
       episodes.value = current.episodes;
       lookup.value[id] = current;
+      if (params.episode) {
+        await nextTick();
+        document.getElementById("episodes")?.scrollIntoView({ block: "start" });
+      }
     } else if (!saved && !past) {
       if (picks) {
         const data = await api<Home>("home", "GET", undefined, signal);
         if (!signal.aborted) {
-          results.value = data.batches.flat();
+          const index = Number(params.batch) || 0;
+          const batches = data.batches.slice();
+          if (batches[index]) batches.unshift(...batches.splice(index, 1));
+          results.value = batches.flat();
           page.value = null;
           seen.value = !data.updating;
           if (data.updating) {
@@ -298,7 +369,9 @@ async function load() {
         return;
       }
       const q = new URLSearchParams();
-      for (const key of ["q", "status", "theme", "sort", "genre", "board"])
+      for (const key of search
+        ? ["q"]
+        : ["status", "theme", "sort", "genre", "board"])
         if (params[key]) q.set(key, params[key]);
       if (rank) {
         q.set("genre", genre || "short_play");
@@ -367,18 +440,6 @@ async function load() {
     if (!signal.aborted) busy.value = false;
   }
 }
-function enter() {
-  const q = keyword.value.trim();
-  if (!q) {
-    focusInput.value?.focus();
-    return;
-  }
-  historyOpen.value = false;
-  void update((s) => {
-    s.terms = [q, ...s.terms.filter((x) => x !== q)].slice(0, 20);
-  });
-  void router.push({ path: "/search", query: { q } });
-}
 function go(item: Show) {
   void router.push("/series/" + item.id);
 }
@@ -414,12 +475,8 @@ function historyClear() {
   if (confirm("清空全部观看历史及播放进度？收藏和搜索记录会保留。"))
     void clear();
 }
-function removeTerm(i?: number) {
-  if (i === undefined && !confirm("清空搜索历史？")) return;
-  void update((s) => {
-    if (i === undefined) s.terms = [];
-    else s.terms.splice(i, 1);
-  });
+function resetFilters() {
+  void router.replace({ path, query: search ? { q: params.q } : {} });
 }
 function filter(k: string, v: string) {
   const q = { ...params, [k]: v };
@@ -443,13 +500,22 @@ onActivated(() => {
   window.addEventListener("scroll", onScroll, { passive: true });
   onScroll();
   if (!home && (!seen.value || detail || picks)) void load();
-  if (home || past || saved) void refreshHistory();
+  if (visibility) {
+    checked.clear();
+    nextTick(observeRows);
+    document.addEventListener("visibilitychange", refreshHistory);
+  }
   nextTick(() => {
     if (focus?.isConnected) focus.focus({ preventScroll: true });
   });
 });
 function leave() {
   openSeq++;
+  generation++;
+  refreshing = false;
+  visibility?.disconnect();
+  visibleRows.clear();
+  document.removeEventListener("visibilitychange", refreshHistory);
   active = false;
   abort.abort();
   busy.value = false;
@@ -461,7 +527,9 @@ onBeforeUnmount(leave);
 <template>
   <div
     class="library"
-    :class="{ 'has-hero': home || detail }"
+    :class="{
+      'has-hero': (home || detail) && (featured || (home ? frontBusy : busy)),
+    }"
     @click="historyOpen = false"
     @focusin="remember"
   >
@@ -481,51 +549,7 @@ onBeforeUnmount(leave);
           >
         </nav>
         <div class="space"></div>
-        <div class="find" @click.stop>
-          <Search :size="18" /><input
-            v-model="keyword"
-            ref="focusInput"
-            maxlength="60"
-            placeholder="搜索短剧"
-            type="text"
-            aria-label="搜索短剧"
-            @focus="historyOpen = true"
-            @keydown.enter="!$event.isComposing && enter()"
-            @keydown.esc="historyOpen = false"
-          />
-          <button
-            v-if="keyword"
-            aria-label="清除关键词"
-            @click="
-              keyword = '';
-              focusInput?.focus();
-            "
-          >
-            <X :size="17" />
-          </button>
-          <div
-            class="search-history"
-            v-if="historyOpen && library.terms.length"
-          >
-            <div>
-              <b>搜索历史</b><button @click="removeTerm()">清空</button>
-            </div>
-            <div v-for="(t, i) in library.terms" :key="t">
-              <button
-                @click="
-                  keyword = t;
-                  enter();
-                "
-              >
-                {{ t }}</button><button
-                @click="removeTerm(i)"
-                aria-label="删除搜索词"
-              >
-                <X :size="15" />
-              </button>
-            </div>
-          </div>
-        </div>
+        <SearchBox :initial="query" v-model="historyOpen" />
         <RouterLink to="/history" :class="{ current: past }"
           ><History :size="20" />观看历史</RouterLink
         >
@@ -534,9 +558,10 @@ onBeforeUnmount(leave);
         >
       </div>
     </header>
-    <main class="wrap main-content">
+    <main ref="content" class="wrap main-content">
       <template v-if="home || detail">
         <section
+          v-if="featured || (home ? frontBusy : busy)"
           class="hero"
           :class="{ detail }"
           @mouseenter="hovered = true"
@@ -633,7 +658,10 @@ onBeforeUnmount(leave);
                       :fill="library.saved[id] ? 'currentColor' : 'none'"
                     />{{ library.saved[id] ? "已收藏" : "收藏" }}
                   </button>
-                  <button @click="watchItem(featured, undefined, true)">
+                  <button
+                    v-if="target(featured).continue"
+                    @click="watchItem(featured, undefined, true)"
+                  >
                     <RotateCcw :size="17" />从头播放
                   </button></template
                 >
@@ -669,7 +697,18 @@ onBeforeUnmount(leave);
           </div>
         </section>
         <section v-if="details" class="selection-main">
-          <section class="seasons" v-if="group.length">
+          <section
+            class="seasons"
+            v-if="group.length"
+            :class="{ expanded: allSeasons }"
+            @keydown.esc="allSeasons = false"
+          >
+            <button
+              v-if="allSeasons"
+              class="season-shade"
+              aria-label="关闭选季"
+              @click="allSeasons = false"
+            ></button>
             <div class="section-title">
               <h2>选季</h2>
               <small>已收录 {{ group.length }} 季</small>
@@ -695,7 +734,10 @@ onBeforeUnmount(leave);
               >
             </div>
           </section>
-          <p class="season-status" v-else-if="seasonsLoading && meta?.season">
+          <p
+            class="season-status reserved"
+            v-else-if="seasonsLoading && meta?.season"
+          >
             正在查找其他季…
           </p>
           <button
@@ -705,15 +747,22 @@ onBeforeUnmount(leave);
           >
             重新查找其他季
           </button>
-          <div class="section-title">
+          <div id="episodes" class="section-title">
             <h2>选集</h2>
             <small>{{ text(details.meta) }}</small>
             <div class="space"></div>
-            <small>━　已看　 <b>━</b>　正在看</small>
+            <small v-if="library.recent[id] || params.episode"
+              >━　已看
+              <template v-if="currentEpisode"
+                >　<b>━</b>　{{
+                  params.episode ? "已选择" : "上次观看"
+                }}</template
+              ></small
+            >
           </div>
           <Episodes
             :data="details"
-            :current="target(details.meta).target?.id"
+            :current="currentEpisode"
             @choose="watchItem(details!.meta, $event)"
           />
         </section>
@@ -738,7 +787,7 @@ onBeforeUnmount(leave);
         <Rail
           v-if="recommended.length || frontBusy"
           title="今日推荐"
-          :to="feed?.updating ? undefined : '/browse?view=picks'"
+          :to="feed?.updating ? undefined : '/browse?view=picks&batch=' + batch"
           :items="recommended"
           :busy="frontBusy"
           :key="'picks' + batch"
@@ -765,25 +814,21 @@ onBeforeUnmount(leave);
         />
       </template>
       <template v-else-if="!detail">
-        <div class="page-title">
+        <div class="page-title" :class="{ searchTitle: search }">
           <h1>{{ tab }}</h1>
           <small v-if="search || rank">{{
             rank
               ? "加载于 " + bottomTime
-              : "已加载 " + results.length + " 部短剧"
+              : "已加载 " +
+                results.length +
+                " 部" +
+                (params.theme || params.status
+                  ? " · 符合 " + searchList.length + " 部"
+                  : "")
           }}</small>
           <div class="space"></div>
           <button v-if="past && log.length" @click="historyClear">
             <Trash2 :size="17" />清空历史
-          </button>
-          <button
-            v-if="search && library.terms.length"
-            @click.stop="
-              historyOpen = !historyOpen;
-              focusInput?.focus();
-            "
-          >
-            <History :size="16" />搜索历史<ChevronDown :size="13" />
           </button>
         </div>
         <div v-if="browse || rank" class="choice-row">
@@ -818,20 +863,23 @@ onBeforeUnmount(leave);
               {{ label }}
             </button>
           </div>
-          <small v-if="rank">{{
-            genre === "comic_series" && board !== "collect"
-              ? "漫剧榜单"
-              : "按" +
-                (board === "new"
-                  ? "上架时间"
-                  : board === "collect"
-                    ? "收藏数"
-                    : "热度") +
-                "排序"
-          }}</small>
+          <details v-if="rank" class="rank-note">
+            <summary>榜单说明</summary>
+            <small>{{
+              genre === "comic_series" && board !== "collect"
+                ? "上游漫剧榜单"
+                : "按" +
+                  (board === "new"
+                    ? "上架时间"
+                    : board === "collect"
+                      ? "收藏数"
+                      : "热度") +
+                  "排序"
+            }}</small>
+          </details>
         </div>
         <template v-if="past">
-          <div class="filters">
+          <div class="filters history-filters" aria-label="按整剧进度筛选">
             <button
               v-for="t in ['全部', '未看完', '已看完']"
               :key="t"
@@ -847,7 +895,11 @@ onBeforeUnmount(leave);
             class="history-day"
           >
             <h3>{{ date }}</h3>
-            <article v-for="r in rows" :key="r.meta.id">
+            <article
+              v-for="r in rows"
+              :key="r.meta.id"
+              :data-progress-id="r.meta.id"
+            >
               <button class="still" @click="watchItem(r.meta)">
                 <img
                   :src="lookup[r.meta.id]?.meta.cover || r.meta.cover"
@@ -860,7 +912,11 @@ onBeforeUnmount(leave);
                   >第 {{ r.episode.index }} 集</span
                 ><small
                   >已看 {{ clock(r.pos) }} / {{ clock(r.length) }}　·　{{
-                    r.ended ? "已看完" : "剩余 " + clock(r.length - r.pos)
+                    r.ended
+                      ? target(r.meta).restart
+                        ? "整剧已看完"
+                        : "本集已看完"
+                      : "剩余 " + clock(r.length - r.pos)
                   }}</small
                 >
               </div>
@@ -886,43 +942,18 @@ onBeforeUnmount(leave);
           <p v-if="!byDate.length" class="empty">暂无符合条件的观看历史</p>
         </template>
         <template v-else>
-          <div
-            class="filters"
-            v-if="
-              !saved && !rank && (filters.theme.length || filters.sort.length)
-            "
-          >
-            <div class="chips" v-if="filters.theme.length">
-              <button
-                v-for="t in ['', ...filters.theme]"
-                :key="t"
-                :class="{ act: (params.theme || '') === t }"
-                @click="filter('theme', t)"
-              >
-                {{ t || "全部" }}
-              </button>
-            </div>
-            <div class="space"></div>
-            <select
-              v-show="filters[key].length"
-              v-for="key in ['status', 'sort'] as const"
-              :key="key"
-              :aria-label="key === 'status' ? '更新状态' : '综合排序'"
-              :value="params[key] || ''"
-              @change="filter(key, ($event.target as HTMLSelectElement).value)"
-            >
-              <option value="">
-                {{ key === "status" ? "更新状态" : "综合排序" }}
-              </option>
-              <option v-for="t in filters[key]" :key="t">{{ t }}</option>
-            </select>
-          </div>
+          <CatalogFilters
+            v-if="search || browse"
+            :filters="filters"
+            :params="params"
+            @change="filter"
+            @reset="resetFilters"
+          />
           <Rail
             grid
             :rank="rank"
-            :items="
-              saved ? favorites.map((x) => lookup[x.id]?.meta || x) : searchList
-            "
+            :saved="saved"
+            :items="saved ? favorites : searchList"
             :busy="busy"
             @play="watchItem"
             @go="go"
@@ -934,8 +965,15 @@ onBeforeUnmount(leave);
             v-else-if="!error && !(saved ? favorites : searchList).length"
             class="empty"
           >
-            {{ saved ? "还没有收藏的短剧" : "未找到匹配的短剧"
-            }}<RouterLink to="/browse"
+            {{
+              saved
+                ? "还没有收藏的短剧"
+                : search && page !== null
+                  ? "已加载的结果中暂无匹配"
+                  : "未找到匹配的短剧"
+            }}<RouterLink
+              v-if="!browse && (!search || page === null)"
+              to="/browse"
               >浏览分类 <ArrowRight :size="15"
             /></RouterLink>
           </div>
@@ -944,11 +982,16 @@ onBeforeUnmount(leave);
             class="more"
             @click="load"
           >
-            加载更多<ChevronDown :size="16" />
+            {{
+              search && (params.theme || params.status)
+                ? "继续查找"
+                : "加载更多"
+            }}<ChevronDown :size="16" />
           </button>
           <Rail
-            v-if="search"
-            title="你可能还喜欢"
+            v-if="search && page === null && !busy && !error"
+            :exclude="results"
+            title="热门短剧"
             query="sort=最高热度"
             @play="watchItem"
             @go="go"

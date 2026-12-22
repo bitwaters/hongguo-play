@@ -177,13 +177,19 @@ export function mix(pools: Show[][], now: number): Home {
         if (seen.has(b[i].id) || seen.has("f:" + family(b[i]))) b.splice(i, 1);
     }
   for (const key of daily) seen.add(key);
+  // Reserve a desktop row before series and completed picks compete for the same shows.
+  const hotRow = take(hot, 8);
   const series = take(
     [...comic, ...ai, ...hot, ...fresh].filter((x) => x.season && x.season > 1),
     8,
   );
   const completed = take(finished, 10);
   const rows = [
-    { title: "真人剧热播", to: "/rank?genre=short_play", items: take(hot, 12) },
+    {
+      title: "真人剧热播",
+      to: "/rank?genre=short_play",
+      items: [...hotRow, ...take(hot, 12 - hotRow.length)],
+    },
     {
       title: "漫剧热播",
       to: "/rank?genre=comic_series",

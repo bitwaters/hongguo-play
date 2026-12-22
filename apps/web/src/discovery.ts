@@ -51,7 +51,11 @@ export function useSeasons(show: Ref<Show | undefined>) {
       group.value = [];
       error.value = false;
       if (!id || !opened) return;
-      const t = window.setTimeout(refresh, show.value?.season ? 0 : 700);
+      if (show.value?.season) {
+        void refresh();
+        return;
+      }
+      const t = window.setTimeout(refresh, 700);
       cleanup(() => clearTimeout(t));
     },
     { immediate: true },

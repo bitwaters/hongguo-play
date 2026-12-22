@@ -4,20 +4,24 @@ import {
   computed,
   nextTick,
   onActivated,
+  watch,
   onMounted,
   onBeforeUnmount,
   ref,
 } from "vue";
-import { onBeforeRouteLeave, onBeforeRouteUpdate } from "vue-router";
+import {
+  RouterLink,
+  onBeforeRouteLeave,
+  onBeforeRouteUpdate,
+} from "vue-router";
 import {
   Play,
-  Info,
   Heart,
   ChevronRight,
   ChevronLeft,
   RotateCcw,
 } from "lucide-vue-next";
-import { api, library, toggle, resume, clock } from "./data";
+import { api, library, toggle, resume, clock, update } from "./data";
 import { genres } from "../../../packages/contracts/index.ts";
 import type {
   Catalog,
@@ -33,6 +37,8 @@ const props = defineProps<{
   items?: Show[];
   wide?: boolean;
   rank?: boolean;
+  saved?: boolean;
+  exclude?: Show[];
   busy?: boolean;
   details?: Record<string, Details>;
 }>();
@@ -89,7 +95,53 @@ onActivated(async () => {
   if (offset && !props.grid)
     rail.value?.scrollTo({ left: offset, behavior: "instant" });
 });
-const list = computed(() => props.items || local.value);
+const list = computed(() => {
+  if (props.items) return props.items;
+  const excluded = new Set(props.exclude?.map((item) => item.id));
+  return local.value.filter((item) => !excluded.has(item.id));
+});
+const overflow = ref(false),
+  left = ref(false),
+  right = ref(false);
+function measure() {
+  const el = rail.value;
+  if (!el || props.grid) return;
+  const max = el.scrollWidth - el.clientWidth;
+  overflow.value = max > 1;
+  left.value = el.scrollLeft > 1;
+  right.value = el.scrollLeft < max - 1;
+}
+const size = new ResizeObserver(measure);
+watch(list, measure, { flush: "post" });
+watch(
+  rail,
+  (row) => {
+    size.disconnect();
+    if (row && !props.grid) size.observe(row);
+  },
+  { flush: "post" },
+);
+onBeforeUnmount(() => size.disconnect());
+const removed = ref<{ meta: Show; at: number }>();
+let undoTimer = 0;
+async function favorite(item: Show) {
+  const record = library.value.saved[item.id];
+  await toggle(item);
+  if (props.saved && record && !library.value.saved[item.id]) {
+    removed.value = record;
+    clearTimeout(undoTimer);
+    undoTimer = window.setTimeout(() => (removed.value = undefined), 5000);
+  }
+}
+function undo() {
+  const record = removed.value;
+  removed.value = undefined;
+  if (record)
+    void update((s) => {
+      s.saved[record.meta.id] ??= record;
+    });
+}
+onBeforeUnmount(() => clearTimeout(undoTimer));
 const last = (item: Show) =>
   resume(item, props.details?.[item.id]?.episodes).target;
 const progress = (item: Show) =>
@@ -131,7 +183,14 @@ function scroll(dir: number) {
 }
 </script>
 <template>
-  <section class="rail" :class="{ grid, wide }">
+  <section
+    v-if="!query || list.length || loading || error"
+    class="rail"
+    :class="{ grid, wide, ranked: rank, saved }"
+  >
+    <div class="toast" role="status" v-if="removed">
+      已取消收藏<button @click="undo">撤销</button>
+    </div>
     <div class="section-title" v-if="title">
       <h2>{{ title }}</h2>
       <div class="space"></div>
@@ -139,10 +198,20 @@ function scroll(dir: number) {
       <RouterLink v-if="to" :to="to"
         >{{ wide ? "全部历史" : "查看全部" }} <ChevronRight :size="15"
       /></RouterLink>
-      <button aria-label="向左翻页" @click="scroll(-1)">
+      <button
+        v-if="overflow"
+        :disabled="!left"
+        aria-label="向左翻页"
+        @click="scroll(-1)"
+      >
         <ChevronLeft :size="21" />
       </button>
-      <button aria-label="向右翻页" @click="scroll(1)">
+      <button
+        v-if="overflow"
+        :disabled="!right"
+        aria-label="向右翻页"
+        @click="scroll(1)"
+      >
         <ChevronRight :size="21" />
       </button>
     </div>
@@ -152,6 +221,7 @@ function scroll(dir: number) {
     <div
       class="tiles"
       ref="rail"
+      @scroll.passive="measure"
       @keydown.left="!grid && scroll(-1)"
       @keydown.right="!grid && scroll(1)"
     >
@@ -160,73 +230,95 @@ function scroll(dir: number) {
         v-for="(item, i) in list"
         :key="item.id"
         :title="item.title"
+        :data-progress-id="wide ? item.id : undefined"
       >
-        <div class="art">
-          <button
-            class="cover"
-            @click="wide ? emit('play', item) : emit('go', item)"
-            :aria-label="item.title"
-          >
-            <img
-              v-if="item.cover && !failed.has(item.id)"
-              v-cover
-              :data-cover="(wide && item.hero) || item.cover"
-              :loading="!lazy && i < 7 ? 'eager' : 'lazy'"
-              @error="failed.add(item.id)"
-              alt=""
-            />
-            <strong v-else>{{ item.title }}</strong>
-            <span v-if="!wide && item.count"
-              >{{ item.status === "完结" ? "全 " : item.status ? "更新至 " : ""
-              }}{{ item.count }} 集</span
+        <component
+          :is="wide ? 'div' : RouterLink"
+          class="tile-main"
+          v-bind="
+            wide ? {} : { to: '/series/' + item.id, 'aria-label': item.title }
+          "
+        >
+          <div class="art">
+            <component
+              :is="wide ? 'button' : 'div'"
+              class="cover"
+              @click="wide && emit('play', item)"
+              :aria-label="wide ? '续播' + item.title : undefined"
             >
-            <em v-if="item.genre && !wide" class="kind" :class="item.genre">{{
-              genres[item.genre]
-            }}</em>
-            <em v-if="item.season && !wide" class="season-badge"
-              >第 {{ item.season }} 季</em
-            >
-            <b v-if="rank">{{ i + 1 }}</b>
-            <template v-if="wide"
-              ><em><Play fill="white" :size="14" /></em
-              ><span v-if="remaining(item)"
-                >剩余 {{ clock(remaining(item)!) }}</span
-              ><i
-                v-if="progress(item) && !progress(item).ended"
-                :style="{
-                  width:
-                    (100 * progress(item).pos) / progress(item).length + '%',
-                }"
-              ></i
-            ></template>
-          </button>
-          <div class="tile-ops">
-            <button @click="emit('play', item)" aria-label="播放短剧">
-              <Play :size="17" fill="currentColor" />
-            </button>
-            <button @click="emit('go', item)" aria-label="查看详情">
-              <Info :size="18" />
-            </button>
-            <button
-              @click="toggle(item)"
-              :aria-label="library.saved[item.id] ? '取消收藏' : '收藏短剧'"
-            >
-              <Heart
-                :fill="library.saved[item.id] ? 'currentColor' : 'none'"
-                :size="18"
+              <img
+                v-if="item.cover && !failed.has(item.id)"
+                v-cover
+                :data-cover="(wide && item.hero) || item.cover"
+                :loading="!lazy && i < 7 ? 'eager' : 'lazy'"
+                @error="failed.add(item.id)"
+                alt=""
               />
-            </button>
+              <strong v-else>{{ item.title }}</strong>
+              <span v-if="!wide && item.count"
+                >{{
+                  item.status === "完结" ? "全 " : item.status ? "更新至 " : ""
+                }}{{ item.count }} 集</span
+              >
+              <em
+                v-if="item.genre && !wide && !rank"
+                class="kind"
+                :class="item.genre"
+                >{{ genres[item.genre] }}</em
+              >
+              <em v-if="item.season && !wide && !rank" class="season-badge"
+                >第 {{ item.season }} 季</em
+              >
+              <b v-if="rank">{{ i + 1 }}</b>
+              <template v-if="wide"
+                ><em><Play fill="white" :size="14" /></em
+                ><span v-if="remaining(item)"
+                  >剩余 {{ clock(remaining(item)!) }}</span
+                ><i
+                  v-if="progress(item) && !progress(item).ended"
+                  :style="{
+                    width:
+                      (100 * progress(item).pos) / progress(item).length + '%',
+                  }"
+                ></i
+              ></template>
+            </component>
           </div>
-        </div>
-        <div class="caption">
-          <button @click="emit('go', item)">{{ item.title }}</button><small
-            v-if="wide"
-            >第 {{ last(item)?.index }} 集</small
+          <div class="caption">
+            <RouterLink
+              v-if="wide"
+              :to="'/series/' + item.id"
+              class="title-link"
+              >{{ item.title }}</RouterLink
+            >
+            <span v-else class="title-link">{{ item.title }}</span>
+            <small v-if="wide">第 {{ last(item)?.index }} 集</small>
+          </div>
+          <small v-if="!wide"
+            ><template v-if="rank && item.season && !/第.+季/.test(item.title)"
+              >第 {{ item.season }} 季 · </template
+            >{{ item.tags.slice(0, 2).join(" · ") || item.status }}</small
           >
+        </component>
+        <div class="tile-ops">
+          <button
+            v-if="!wide"
+            @click="emit('play', item)"
+            aria-label="播放短剧"
+          >
+            <Play :size="17" fill="currentColor" />
+          </button>
+          <button
+            class="favorite"
+            @click="favorite(item)"
+            :aria-label="library.saved[item.id] ? '取消收藏' : '收藏短剧'"
+          >
+            <Heart
+              :fill="library.saved[item.id] ? 'currentColor' : 'none'"
+              :size="18"
+            />
+          </button>
         </div>
-        <small v-if="!wide">{{
-          item.tags.slice(0, 2).join(" · ") || item.status
-        }}</small>
       </article>
       <template v-if="busy || loading"
         ><div class="art skeleton" v-for="n in 7" :key="n"></div

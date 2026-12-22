@@ -23,7 +23,7 @@ import {
   Maximize,
   Minimize,
   Heart,
-  PanelRightClose,
+  Ellipsis,
   LayoutGrid,
   History,
   Info,
@@ -43,6 +43,7 @@ import {
   library,
   clock,
 } from "./data";
+import { useHandoff } from "./handoff";
 import { engine } from "./playback";
 import { useSeasons } from "./discovery";
 import type { Season } from "../../../packages/contracts/index.ts";
@@ -83,6 +84,11 @@ const {
   playing,
   session,
 } = p;
+const { still, begin, finish, switching, quiet } = useHandoff(
+  frame,
+  status,
+  failure,
+);
 const sideMode = computed(() => wide.value && !theater.value && !full.value);
 const shown = computed(() =>
   sideMode.value ? !settings.value.collapsed : drawer.value,
@@ -145,7 +151,7 @@ function pick(ep: Episode) {
     choose(ep);
     return;
   }
-  if (!sideMode.value) closeDrawer();
+  if (drawer.value) closeDrawer();
   markPlayback(other.meta.id, ep.id);
   autoTo = "";
   void router.replace("/watch/" + other.meta.id + "/" + ep.id);
@@ -211,7 +217,7 @@ watch(playing, (value) => {
 function choose(ep?: Episode, automatic = false) {
   cancelNext();
   if (!ep?.available || !details.value) return;
-  if (!sideMode.value) closeDrawer();
+  if (drawer.value) closeDrawer();
   if (ep.id === active.value?.id) {
     if (v.value?.ended) p.retry();
     return;
@@ -240,6 +246,7 @@ async function load() {
       !details.value.episodes.some((e) => e.id === epId && e.available) ||
       !active.value
     ) {
+      finish();
       p.stop();
       const d = await info(id, { episode: epId });
       if (n !== seq) return;
@@ -247,12 +254,22 @@ async function load() {
     }
     const ep = details.value.episodes.find((e) => e.id === epId && e.available);
     if (!ep) {
+      finish();
       p.stop();
       err.value = "该集不可用，请重新选集";
       return;
     }
     const auto = ep.id === autoTo;
     autoTo = "";
+    if (
+      v.value &&
+      active.value &&
+      paths.value === id &&
+      Math.abs(ep.index - active.value.index) === 1 &&
+      (frame.value || switching.value)
+    ) {
+      begin(v.value, canvas.value);
+    } else finish();
     await p.start(
       details.value,
       ep,
@@ -267,33 +284,73 @@ async function load() {
     )
       message("本集暂无所选画质，已切换为自动");
   } catch (e) {
-    if (n === seq) err.value = (e as Error).message;
+    if (n === seq) {
+      finish();
+      err.value = (e as Error).message;
+    }
   }
 }
 watch(() => route.fullPath, load);
-function activity() {
-  visible.value = true;
+let keyboard = false;
+let touching = false;
+let skipTap = false;
+const more = ref(false);
+function scheduleHide() {
   clearTimeout(hide);
+  if (
+    !opened ||
+    !playing.value ||
+    popup.value ||
+    drawer.value ||
+    more.value ||
+    touching
+  )
+    return;
   hide = window.setTimeout(() => {
-    if (
-      playing.value &&
-      !popup.value &&
-      !drawer.value &&
-      !shell.value?.matches(":focus-within")
-    )
-      visible.value = false;
+    if (keyboard && shell.value?.matches(":focus-within")) return;
+    visible.value = false;
   }, 3000);
 }
+function activity() {
+  visible.value = true;
+  scheduleHide();
+}
+watch([playing, popup, drawer, more, frame], scheduleHide);
+function pointerMove(e: PointerEvent) {
+  if (e.pointerType === "mouse") {
+    keyboard = false;
+    activity();
+  }
+}
+function pointerDown(e: PointerEvent) {
+  touching = true;
+  keyboard = false;
+  skipTap = e.pointerType === "touch" && !visible.value && playing.value;
+  activity();
+}
+function pointerUp() {
+  if (!touching) return;
+  touching = false;
+  scheduleHide();
+}
+function screenClick() {
+  if (skipTap || popup.value || more.value) {
+    skipTap = false;
+    return;
+  }
+  void p.toggle();
+}
 function closeDrawer() {
+  if (!drawer.value) return;
   drawer.value = false;
-  nextTick(() => toggleBtn.value?.focus());
+  if (keyboard) nextTick(() => toggleBtn.value?.focus());
 }
 function panelToggle() {
   if (sideMode.value) void prefs({ collapsed: !settings.value.collapsed });
   else if (drawer.value) closeDrawer();
   else {
     drawer.value = true;
-    nextTick(() => panel.value?.querySelector("button")?.focus());
+    if (keyboard) nextTick(() => panel.value?.querySelector("button")?.focus());
   }
 }
 function back() {
@@ -309,7 +366,7 @@ async function fullscreen() {
     if (full.value) await document.exitFullscreen();
     else await shell.value!.requestFullscreen();
   } catch {
-    message("浏览器未允许全屏，请使用网页全屏");
+    message("浏览器未允许全屏");
   }
 }
 function changeSpeed(speed: number) {
@@ -322,6 +379,8 @@ function volume(volume: number) {
   void prefs({ volume });
 }
 function press(e: KeyboardEvent) {
+  if (e.key === "Tab") keyboard = true;
+  activity();
   if (
     e.isComposing ||
     e.ctrlKey ||
@@ -338,6 +397,7 @@ function press(e: KeyboardEvent) {
     return;
   if (e.key === "Escape") {
     if (popup.value) popup.value = "";
+    else if (more.value) more.value = false;
     else if (drawer.value) closeDrawer();
     else if (full.value) void fullscreen();
     else theater.value = false;
@@ -356,6 +416,7 @@ function visibility() {
   }
 }
 function pagehide() {
+  finish();
   cancelNext();
   resetPreview();
   p.stop();
@@ -370,6 +431,8 @@ onActivated(() => {
   });
   observer.observe(shell.value!);
   wide.value = shell.value!.getBoundingClientRect().width >= 1200;
+  window.addEventListener("pointerup", pointerUp);
+  window.addEventListener("pointercancel", pointerUp);
   window.addEventListener("keydown", press);
   document.addEventListener("fullscreenchange", sync);
   document.addEventListener("visibilitychange", visibility);
@@ -387,6 +450,10 @@ function leave() {
   observer?.disconnect();
   clearTimeout(timer);
   clearTimeout(hide);
+  finish();
+  touching = more.value = keyboard = false;
+  window.removeEventListener("pointerup", pointerUp);
+  window.removeEventListener("pointercancel", pointerUp);
   window.removeEventListener("keydown", press);
   document.removeEventListener("fullscreenchange", sync);
   document.removeEventListener("visibilitychange", visibility);
@@ -398,6 +465,17 @@ function leave() {
 onDeactivated(leave);
 onBeforeUnmount(leave);
 watch(sideMode, () => (drawer.value = false));
+watch(
+  () => preview.value,
+  (value, old) => {
+    if (!value && old)
+      nextTick(() =>
+        panel.value
+          ?.querySelector(".chosen")
+          ?.scrollIntoView({ block: "nearest" }),
+      );
+  },
+);
 watch(
   () => settings.value.auto,
   (enabled) => {
@@ -411,27 +489,40 @@ watch(
     ref="shell"
     class="cinema"
     :class="{ theater, full }"
-    @mousemove="activity"
+    @pointerdown="pointerDown"
+    @pointermove="pointerMove"
     @focusin="activity"
-    @click="popup = ''"
+    @focusout="scheduleHide"
+    @click="
+      popup = '';
+      more = false;
+    "
   >
     <section
       class="stage"
-      :class="{ idle: !visible && playing && !status && !failure }"
+      :class="{ idle: !visible && ((playing && !status) || quiet) && !failure }"
     >
-      <div class="screen" @click="p.toggle" @dblclick="fullscreen">
+      <div class="screen" @click="screenClick" @dblclick="fullscreen">
         <video ref="v" playsinline disablepictureinpicture></video
-        ><canvas hidden ref="canvas"></canvas>
+        ><canvas hidden ref="canvas"></canvas
+        ><canvas
+          ref="still"
+          hidden
+          class="still-frame"
+          aria-hidden="true"
+        ></canvas>
       </div>
       <div class="stage-top controls">
         <button @click="back" aria-label="返回"><ArrowLeft :size="26" /></button
         ><strong>{{ showTitle }}</strong
         ><span v-if="active">第 {{ active.index }} 集</span>
-        <button class="pick" ref="toggleBtn" @click="panelToggle">
-          <PanelRightClose v-if="shown && sideMode" :size="18" /><LayoutGrid
-            v-else
-            :size="18"
-          />{{ shown && sideMode ? "收起选集" : "选集" }}
+        <button
+          v-if="!(shown && sideMode)"
+          class="pick"
+          ref="toggleBtn"
+          @click="panelToggle"
+        >
+          <LayoutGrid :size="18" />选集
         </button>
       </div>
       <div v-if="pendingNext" class="next-season" role="status">
@@ -443,10 +534,25 @@ watch(
       <div v-if="err || failure" class="feedback" role="alert">
         <p>{{ err || failure }}</p>
         <button class="primary" @click="err ? load() : p.retry()">
-          <RotateCcw :size="18" />重试</button
-        ><button @click="back">返回选集</button>
+          <RotateCcw :size="18" />{{
+            err && !details ? "重新加载目录" : "重试"
+          }}</button
+        ><button
+          v-if="paths"
+          @click="
+            router.replace(
+              '/series/' +
+                paths +
+                '?episode=' +
+                encodeURIComponent(String(route.params.episode)) +
+                '#episodes',
+            )
+          "
+        >
+          去选集</button
+        ><button v-else @click="back">返回</button>
       </div>
-      <div v-else-if="status" class="feedback" role="status">
+      <div v-else-if="status && !quiet" class="feedback" role="status">
         <template v-if="status.includes('点击')"
           ><button class="primary" @click="p.toggle">
             <Play :size="18" fill="currentColor" />点击继续播放
@@ -460,7 +566,7 @@ watch(
         >
       </div>
       <button
-        v-else-if="!playing"
+        v-else-if="!playing && !switching"
         class="play-center"
         @click="p.toggle"
         aria-label="继续播放"
@@ -512,83 +618,100 @@ watch(
           >
           <div class="space"></div>
           <button
-            role="switch"
-            :aria-checked="settings.auto"
-            @click="prefs({ auto: !settings.auto })"
+            class="more-controls"
+            aria-label="更多"
+            :aria-expanded="more"
+            @click.stop="
+              more = !more;
+              popup = '';
+            "
           >
-            连播<i class="switch" :class="{ on: settings.auto }"></i>
+            <Ellipsis />
           </button>
-          <small v-if="mode" class="mode">{{ mode }}</small>
-          <div class="pop">
+          <div class="play-options" :class="{ open: more }" @click.stop>
             <button
-              aria-label="倍速"
-              @click.stop="popup = popup === 'speed' ? '' : 'speed'"
+              role="switch"
+              :aria-checked="settings.auto"
+              @click="prefs({ auto: !settings.auto })"
             >
-              {{
-                settings.speed
-                  .toFixed(settings.speed === 1 ? 1 : 2)
-                  .replace(/([1-9])0$/, "$1")
-              }}x
+              连播<i class="switch" :class="{ on: settings.auto }"></i>
             </button>
-            <div v-if="popup === 'speed'" class="menu">
+            <small v-if="mode" class="mode">{{ mode }}</small>
+            <div class="pop">
               <button
-                v-for="n in [0.5, 0.75, 1, 1.25, 1.5, 2]"
-                :key="n"
-                :class="{ current: n === settings.speed }"
-                @click="changeSpeed(n)"
+                aria-label="倍速"
+                @click.stop="popup = popup === 'speed' ? '' : 'speed'"
               >
-                {{ n }}x
+                {{
+                  settings.speed
+                    .toFixed(settings.speed === 1 ? 1 : 2)
+                    .replace(/([1-9])0$/, "$1")
+                }}x
               </button>
+              <div v-if="popup === 'speed'" class="menu">
+                <button
+                  v-for="n in [0.5, 0.75, 1, 1.25, 1.5, 2]"
+                  :key="n"
+                  :class="{ current: n === settings.speed }"
+                  @click="changeSpeed(n)"
+                >
+                  {{ n }}x
+                </button>
+              </div>
             </div>
-          </div>
-          <div class="pop">
-            <button
-              aria-label="清晰度"
-              :disabled="options.length < 2"
-              @click.stop="popup = popup === 'quality' ? '' : 'quality'"
-            >
-              {{ settings.quality === actual && actual ? "" : "自动"
-              }}{{
-                actual
-                  ? (settings.quality === actual ? "" : " · ") + actual + "p"
-                  : ""
-              }}
-            </button>
-            <div v-if="popup === 'quality'" class="menu">
+            <div class="pop">
               <button
-                v-for="n in [0, ...options]"
-                :key="n"
-                @click="
-                  popup = '';
-                  p.quality(n);
-                "
+                aria-label="清晰度"
+                :disabled="options.length < 2"
+                @click.stop="popup = popup === 'quality' ? '' : 'quality'"
               >
-                {{ n ? n + "p" : "自动" }}
+                {{ settings.quality === actual && actual ? "" : "自动"
+                }}{{
+                  actual
+                    ? (settings.quality === actual ? "" : " · ") + actual + "p"
+                    : ""
+                }}
               </button>
+              <div v-if="popup === 'quality'" class="menu">
+                <button
+                  v-for="n in [0, ...options]"
+                  :key="n"
+                  @click="
+                    popup = '';
+                    p.quality(n);
+                  "
+                >
+                  {{ n ? n + "p" : "自动" }}
+                </button>
+              </div>
             </div>
-          </div>
-          <div class="pop volume">
-            <button
-              aria-label="静音"
-              @click="volume(settings.volume ? 0 : 0.85)"
-            >
-              <component :is="settings.volume ? Volume2 : VolumeX" :size="22" />
-            </button>
-            <div class="menu">
-              <input
-                aria-label="音量"
-                type="range"
-                min="0"
-                max="1"
-                step=".01"
-                :value="settings.volume"
-                @input="
-                  volume(Number(($event.target as HTMLInputElement).value))
-                "
-              />
+            <div class="pop volume">
+              <button
+                aria-label="静音"
+                @click="volume(settings.volume ? 0 : 0.85)"
+              >
+                <component
+                  :is="settings.volume ? Volume2 : VolumeX"
+                  :size="22"
+                />
+              </button>
+              <div class="menu">
+                <input
+                  aria-label="音量"
+                  type="range"
+                  min="0"
+                  max="1"
+                  step=".01"
+                  :value="settings.volume"
+                  @input="
+                    volume(Number(($event.target as HTMLInputElement).value))
+                  "
+                />
+              </div>
             </div>
           </div>
           <button
+            v-if="wide && !full"
             aria-label="网页全屏"
             @click="
               theater = !theater;
@@ -625,12 +748,23 @@ watch(
               details.meta.season ? "第 " + details.meta.season + " 季 " : ""
             }}第 {{ active?.index }} 集</b
           >
-          <button @click="saveShow(details.meta)">
+        </div>
+        <label v-if="preview" class="browsing"
+          >浏览第 {{ preview.meta.season }} 季</label
+        >
+        <div v-if="listing" class="season-actions">
+          <button @click="saveShow(listing.meta)">
             <Heart
               :size="17"
-              :fill="library.saved[paths] ? 'currentColor' : 'none'"
-            />{{ library.saved[paths] ? "已收藏" : "收藏" }}
+              :fill="library.saved[listing.meta.id] ? 'currentColor' : 'none'"
+            />{{ library.saved[listing.meta.id] ? "已收藏" : "收藏"
+            }}{{ preview ? "第 " + listing.meta.season + " 季" : "" }}
           </button>
+          <RouterLink :to="'/series/' + listing.meta.id"
+            ><Info :size="16" />{{
+              preview ? "第 " + listing.meta.season + " 季详情" : "剧目详情"
+            }}</RouterLink
+          >
         </div>
         <select
           v-if="group.length"
@@ -662,12 +796,12 @@ watch(
           :data="listing"
           :current="preview ? undefined : active?.id"
           side
+          :preview="!!preview"
+          @return-current="resetPreview"
           @choose="pick($event)"
         />
         <div class="side-bottom">
-          <RouterLink :to="'/series/' + paths"
-            ><Info :size="18" />剧目详情</RouterLink
-          ><RouterLink to="/history"><History :size="18" />观看历史</RouterLink>
+          <RouterLink to="/history"><History :size="18" />观看历史</RouterLink>
         </div>
       </template>
     </aside>

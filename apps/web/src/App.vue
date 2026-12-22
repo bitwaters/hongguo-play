@@ -6,7 +6,13 @@ import { notice } from "./data";
     <KeepAlive :max="8"
       ><component
         :is="Component"
-        :key="route.path.startsWith('/watch/') ? 'watch' : route.fullPath"
+        :key="
+          route.path.startsWith('/watch/')
+            ? 'watch'
+            : route.path === '/search'
+              ? JSON.stringify(['search', route.query.q])
+              : route.fullPath
+        "
     /></KeepAlive>
   </RouterView>
   <div v-if="notice" class="toast" role="status">
