@@ -2,7 +2,6 @@
 import os
 import shutil
 import sys
-import time
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -97,16 +96,19 @@ def watch(page):
     assert page.evaluate("!!document.fullscreenElement")
     print("PASS fullscreen, prewarm adoption, idle and return to playing season")
 
-    def delay(route):
-        time.sleep(.55)
-        route.continue_()
-
-    page.route("**/api/v1/playbacks", delay, times=1)
+    pending = []
+    page.route("**/api/v1/playbacks", lambda route: pending.append(route), times=1)
     page.mouse.move(220, 200)
     next_button.click()
     expect(stage.locator(".feedback")).to_be_hidden()
     expect(stage.locator(".still-frame")).to_be_visible()
-    expect(stage.locator(".feedback")).to_contain_text("正在准备本集")
+    cancel = stage.locator('[aria-label="取消切集"]')
+    expect(cancel).to_be_visible()
+    expect(cancel.locator("span")).to_have_count(0)
+    expect(cancel.locator("span")).to_contain_text("等待第 4 集")
+    expect(stage.locator(".feedback")).to_be_hidden()
+    pending[0].continue_()
+    expect(cancel).to_be_hidden()
     expect(stage.locator(".still-frame")).to_be_hidden()
     page.route("**/api/v1/playbacks", lambda r: r.fulfill(
         status=415, json={"errorCode": "UNSUPPORTED", "reason": "测试"}))

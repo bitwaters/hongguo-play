@@ -1,4 +1,4 @@
-import { computed, ref, watch, type Ref } from "vue";
+import { ref, watch, type Ref } from "vue";
 
 // One decoder. Hold a copy of the last frame until the replacement actually renders.
 export function useHandoff(
@@ -8,12 +8,12 @@ export function useHandoff(
 ) {
   const still = ref<HTMLCanvasElement>();
   const switching = ref(false);
-  const waiting = ref(false);
+  const indicator = ref<"hidden" | "icon" | "label">("hidden");
   let timer = 0;
-  const quiet = computed(() => switching.value && !waiting.value);
   function finish() {
     clearTimeout(timer);
-    switching.value = waiting.value = false;
+    switching.value = false;
+    indicator.value = "hidden";
     if (still.value && !still.value.hidden) {
       still.value.hidden = true;
       still.value.width = still.value.height = 1;
@@ -45,12 +45,15 @@ export function useHandoff(
     }
     clearTimeout(timer);
     switching.value = true;
-    waiting.value = false;
-    timer = window.setTimeout(() => (waiting.value = true), 250);
+    indicator.value = "hidden";
+    timer = window.setTimeout(() => {
+      indicator.value = "icon";
+      timer = window.setTimeout(() => (indicator.value = "label"), 1250);
+    }, 250);
   }
   watch([frame, failure, status], ([ready, error, text]) => {
     if (switching.value && (ready || error || /点击|重试|失败|离线/.test(text)))
       finish();
   });
-  return { still, begin, finish, switching, quiet };
+  return { still, begin, finish, switching, indicator };
 }

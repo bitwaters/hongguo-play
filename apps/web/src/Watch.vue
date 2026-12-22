@@ -84,7 +84,7 @@ const {
   playing,
   session,
 } = p;
-const { still, begin, finish, switching, quiet } = useHandoff(
+const { still, begin, finish, switching, indicator } = useHandoff(
   frame,
   status,
   failure,
@@ -500,7 +500,9 @@ watch(
   >
     <section
       class="stage"
-      :class="{ idle: !visible && ((playing && !status) || quiet) && !failure }"
+      :class="{
+        idle: !visible && ((playing && !status) || switching) && !failure,
+      }"
     >
       <div class="screen" @click="screenClick" @dblclick="fullscreen">
         <video ref="v" playsinline disablepictureinpicture></video
@@ -552,7 +554,20 @@ watch(
           去选集</button
         ><button v-else @click="back">返回</button>
       </div>
-      <div v-else-if="status && !quiet" class="feedback" role="status">
+      <div v-else-if="switching" class="transition-status" role="status">
+        <button
+          v-if="indicator !== 'hidden'"
+          aria-label="取消切集"
+          title="取消切集"
+          @click="back"
+        >
+          <LoaderCircle class="spinner" :size="17" />
+          <span v-if="indicator === 'label'"
+            >等待第 {{ active?.index }} 集 · 取消</span
+          >
+        </button>
+      </div>
+      <div v-else-if="status" class="feedback" role="status">
         <template v-if="status.includes('点击')"
           ><button class="primary" @click="p.toggle">
             <Play :size="18" fill="currentColor" />点击继续播放
