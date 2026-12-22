@@ -89,6 +89,17 @@ const { still, begin, finish, switching, indicator } = useHandoff(
   status,
   failure,
 );
+// The browser pauses at the end before the router selects the next episode.
+const continuing = computed(
+  () =>
+    switching.value ||
+    (!playing.value &&
+      frame.value &&
+      settings.value.auto &&
+      v.value?.ended &&
+      !!active.value &&
+      !!p.adjacent(1)),
+);
 const sideMode = computed(() => wide.value && !theater.value && !full.value);
 const shown = computed(() =>
   sideMode.value ? !settings.value.collapsed : drawer.value,
@@ -501,7 +512,7 @@ watch(
     <section
       class="stage"
       :class="{
-        idle: !visible && ((playing && !status) || switching) && !failure,
+        idle: !visible && ((playing && !status) || continuing) && !failure,
       }"
     >
       <div class="screen" @click="screenClick" @dblclick="fullscreen">
@@ -581,7 +592,7 @@ watch(
         >
       </div>
       <button
-        v-else-if="!playing && !switching"
+        v-else-if="!playing && !continuing"
         class="play-center"
         @click="p.toggle"
         aria-label="继续播放"

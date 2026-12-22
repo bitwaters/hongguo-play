@@ -268,23 +268,28 @@ export function engine(
       settings.value.auto &&
       !v.paused &&
       !v.seeking &&
-      v.readyState >= 3 &&
-      Number.isFinite(v.duration) &&
-      prewarmDue(
-        v.duration,
-        v.currentTime,
-        v.playbackRate,
-        buffer.value - v.currentTime,
-        pb.track.bitrate || 0,
-        samples,
-      ) &&
       !document.hidden &&
       !(navigator as any).connection?.saveData;
     if (!allowed) {
       if (nextWarm.active) unWarm();
       return;
     }
-    if (!nextWarm.begin()) return;
+    // The lead window decides when to start, not when to revoke. At the
+    // last timeupdate currentTime can already equal duration before ended.
+    if (
+      nextWarm.active ||
+      v.readyState < 3 ||
+      !prewarmDue(
+        v.duration,
+        v.currentTime,
+        v.playbackRate,
+        buffer.value - v.currentTime,
+        pb.track.bitrate || 0,
+        samples,
+      ) ||
+      !nextWarm.begin()
+    )
+      return;
     const key = ++warmRev;
     try {
       const r = await api<{ id?: string }>("prewarm", "POST", {

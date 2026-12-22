@@ -77,9 +77,21 @@ def watch(page):
       });
       obs.observe(document.querySelector('.stage'), {childList:true,subtree:true,characterData:true});
     }""")
+    # The final timeupdate can report zero remaining before the ended event.
+    with page.expect_response("**/api/v1/prewarm", timeout=12000) as warm:
+        page.wait_for_function("()=>document.querySelector('video').currentTime > 7")
+    assert warm.value.json().get("id")
+    page.wait_for_function("()=>document.querySelector('video').currentTime > 10")
+    page.evaluate("""() => {
+      const v = document.querySelector('video');
+      if (v.ended || v.paused) throw Error("expected active video");
+      Object.defineProperty(v, 'currentTime', {value:v.duration, configurable:true});
+      try { v.dispatchEvent(new Event('timeupdate')); }
+      finally { delete v.currentTime; }
+    }""")
     with page.expect_request("**/api/v1/playbacks", timeout=16000) as request:
         page.wait_for_url("**/ep2", timeout=16000)
-    assert request.value.post_data_json.get("prewarmId")
+    assert request.value.post_data_json.get("prewarmId") == warm.value.json()["id"]
     page.wait_for_function("()=>document.querySelector('video').currentTime > .4")
     expect(page.locator(".stage.idle")).to_be_visible()
     assert not page.evaluate("prompts.some(t=>t.includes('正在准备本集'))"), "cached transition"
