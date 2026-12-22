@@ -1,4 +1,4 @@
-import { seriesFields, seasonLookup } from "./discovery.ts";
+import { seriesFields, seasonLookup, type Candidate } from "./seasons.ts";
 import type { Genre, Season } from "../../../packages/contracts/index.ts";
 import { kidTracks } from "./kid.ts";
 import { createRequire } from "node:module";
@@ -115,13 +115,17 @@ export function production(
   }
   const text = (v: unknown) =>
     typeof v === "string" ? v.replace(/<[^>]*>/g, "").trim() : "";
-  const registry = new Map<string, { genre?: Genre; producer: string }>();
+  const registry = new Map<
+    string,
+    { genre?: Genre; producer: string; albumId?: string }
+  >();
   function remember(v: any, channel?: Genre) {
     const key = String(v.series_id),
       prev = registry.get(key);
     const meta = {
       genre: channel || prev?.genre,
       producer: text(v.copyright) || prev?.producer || "",
+      albumId: text(v.related_album_id) || prev?.albumId,
     };
     if (registry.size >= 8000) registry.delete(registry.keys().next().value!);
     registry.set(key, meta);
@@ -136,7 +140,11 @@ export function production(
       id: String(v.series_id),
       title: text(v.title),
       genre: remember(v, channel).genre,
-      ...seriesFields(text(v.title)),
+      ...seriesFields(
+        text(v.title),
+        Number(v.season_index),
+        text(v.related_album_id),
+      ),
       intro: text(v.abstract),
       count: Number(v.episode_cnt) || null,
       plays: Number(v.play_cnt) || 0,
@@ -150,21 +158,36 @@ export function production(
       hero: cover(v.horiz_cover),
     };
   }
-  const related = seasonLookup(async (word) => {
-    let result = await client.searchPage(word, 20, 0);
-    if (
-      result.hasMore &&
-      result.items.filter((v: any) => !!seriesFields(text(v.title)).season)
-        .length >= 19
-    )
-      result = await client.searchPage(word, 40, 0);
-    return result.items.map((v: any) => ({
+  function candidate(v: any): Candidate {
+    const title = text(v.title);
+    const index = Number(v.season_index);
+    const known = remember(v);
+    return {
       id: String(v.series_id),
-      title: text(v.title),
-      count: Number(v.episode_cnt) || null,
-      ...remember(v),
-    }));
-  });
+      title,
+      count: Number(v.episode_cnt) || 0,
+      ...known,
+      season:
+        Number.isInteger(index) && index > 0 && index <= 999
+          ? index
+          : undefined,
+    };
+  }
+  const related = seasonLookup(
+    async (word, limit) => {
+      const result = await client.searchPage(word, limit, 0);
+      return result.items.map(candidate);
+    },
+    {
+      async plan(id) {
+        return (await client.getSeriesSeasons(id)).map(candidate);
+      },
+      async verify(ids) {
+        const [details] = await client.getEpisodesBatch(ids);
+        return Object.values(details).map(candidate);
+      },
+    },
+  );
   return {
     keepCovers,
     async seasons(id) {
@@ -172,6 +195,8 @@ export function production(
       return related({
         id,
         title: meta.title,
+        albumId: meta.albumId,
+        season: meta.season,
         count: meta.count,
         producer: registry.get(id)?.producer || "",
         genre: meta.genre,

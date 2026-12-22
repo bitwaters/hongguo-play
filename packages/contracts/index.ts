@@ -10,6 +10,8 @@ export type Season = {
   season: number;
   count: number | null;
   trusted: boolean;
+  /** Show the original title for a differently named installment. */
+  showTitle?: boolean;
 };
 export type Home = {
   updating?: boolean;
@@ -23,6 +25,7 @@ export type Show = {
   genre?: Genre;
   season?: number;
   family?: string;
+  albumId?: string;
   id: string;
   title: string;
   cover: string;

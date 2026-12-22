@@ -202,6 +202,13 @@ function buildHeaders(body) {
   return { headers, data };
 }
 
+// These IDs can be unquoted 64-bit integers. Read the original JSON token
+// before rounding can change which series or album it identifies (Node 24).
+function catalogId(key, value, context) {
+  if (typeof value !== 'number' || !['related_album_id', 'series_id', 'book_id', 'search_result_id'].includes(key)) return value;
+  return /^\d{5,22}$/.test(context.source) ? context.source : '';
+}
+
 /** 单次 API 调用（不含重试）。 */
 async function apiOnce(method, pathname, body, extraQuery, signed) {
   let url = buildUrl(pathname, extraQuery);
@@ -239,7 +246,7 @@ async function apiOnce(method, pathname, body, extraQuery, signed) {
   const text = res.text();
   let j;
   try {
-    j = Json.parseObject(text);
+    j = Json.parseObject(text, /"(?:related_album_id|series_id|book_id|search_result_id)"\s*:\s*\d/.test(text) ? catalogId : undefined);
   } catch (e) {
     const err = new Safeguards.UpstreamResponseError('上游未返回 JSON');
     const diag = Json.obj();
@@ -399,6 +406,8 @@ function parseSearchCell(cellObj) {
     : Json.optLong(inner.series_play_cnt, 0);
   out.hot = str(vdata, 'rec_text');
   out.copyright = str(vdata, 'copyright');
+  out.related_album_id = str(vdata, 'related_album_id') || str(inner, 'related_album_id');
+  out.season_index = num(vdata, 'season_index') || num(inner, 'season_index');
   let cover = str(vdata, 'cover');
   if (cover === '') cover = str(inner, 'series_cover');
   out.cover = cover;
@@ -491,6 +500,8 @@ function parseEpisodeDetail(sid, vd) {
 
   const meta = Json.obj();
   meta.series_id = String(sid);
+  meta.related_album_id = str(vd, 'related_album_id');
+  meta.season_index = num(vd, 'season_index');
   const title = str(vd, 'series_title');
   meta.title = title === '' ? String(sid) : title;
   meta.abstract = str(vd, 'series_intro');
@@ -699,6 +710,17 @@ async function getEpisodes(seriesId) {
     Log.warn('无法获取剧集信息 (' + sid + ')：' + e.message);
     throw e;
   }
+}
+
+// The series row of the detail page also includes announced seasons with
+// zero episodes. Keep those here to distinguish them from missing results.
+async function getSeriesSeasons(seriesId) {
+  const j = await api('GET', '/reading/bookapi/plan/v1/', null, {
+    book_id: seriesId, from: 'single_col_same_ip_series', scene: '10',
+    session_uuid: crypto.randomUUID(), user_is_login: '0', filter_ids: seriesId,
+  }, 1, true);
+  const cell = Json.optArr(j.data).find(c => c?.show_type === 547);
+  return Json.optArr(cell?.video_data).filter(Boolean);
 }
 
 /** 批量取剧集元数据。 */
@@ -1413,6 +1435,7 @@ module.exports = {
   searchPage,
   getEpisodes,
   getEpisodesBatch,
+  getSeriesSeasons,
   findOtherSeasons,
   normalizeCopyright,
   copyrightMatches,

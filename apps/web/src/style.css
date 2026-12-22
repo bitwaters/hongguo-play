@@ -1477,6 +1477,16 @@ nav .selected:after {
 .season-strip a small {
   font-size: 0.8rem;
 }
+.season-strip .season-title {
+  max-width: 11em;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.season-note {
+  color: #b0b0bd;
+  font-size: 0.85rem;
+}
 .season-strip .on small {
   color: #ff9ea9;
 }

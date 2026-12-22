@@ -24,53 +24,27 @@ function cnNumToNum(v) {
   return /[十百]/.test(s) ? n + d : Number([...s].map((c) => CN_DIGITS[c] || 0).join('') || 0);
 }
 
-/**
- * 解析剧名里的季数。
- *
- * 匹配格式（小写 + 去空格后）：
- *   - 「xxx第N季」「xxx第N部」
- *   - 「xxx（N）」「xxx(N)」
- *   - 「xxx Season N」
- *
- * @param {string} title 原始剧名
- * @returns {{ base: string, season: number, explicit: boolean }}
- *   base: 去掉季数修饰词后的基础名；无季数时 base 为整个标题，season=1，explicit=false
- */
+/** Only unambiguous markers belong on cards. Bare numbers are search hints. */
 function parseSeason(title) {
-  const raw = String(title === null || title === undefined ? '' : title);
-  // 归一化：NFKC + 收成单空格，保留原大小写
-  const text = raw.normalize('NFKC').replace(/\s+/g, ' ').trim();
-  // compact：去所有空格、小写，用于匹配季数锚点
-  const compact = text.toLowerCase().replace(/\s+/g, '');
-  const re = /^(.*?)(?:(?:第)?([一二三四五六七八九十百零两\d]+)[季部]|[（(](?:第)?([一二三四五六七八九十百零两\d]+)[）)]|season(\d+))$/;
-  const m = re.exec(compact);
-  if (!m) return { base: raw, season: 1, explicit: false };
-  const value = m[2] || m[3] || m[4];
-  let season = cnNumToNum(value);
-  // 括号里的数字可能是年份或其他元信息；只接受 1~99 作为季数
-  if (m[3] && season > 99) return { base: raw, season: 1, explicit: false };
-  if (!Number.isFinite(season) || season < 1 || season > 99) {
-    return { base: raw, season: 1, explicit: false };
-  }
-  // compact 是 text 去空格小写后的结果，长度差即为空格数。
-  // 从 text 里取前 baseLen 个"非空格字符"对应的原始子串，还原带空格的 base。
-  const baseLen = (m[1] || '').length;
-  let base = '';
-  for (let i = 0; i < text.length && base.length < baseLen; i++) {
-    if (text[i] !== ' ') base += text[i];
-  }
-  // 在原始 raw 里从开头取到 base 结束的位置（保留原始大小写与空格）
-  // 简单做法：直接在 text（保留原始空格与大小写）里重新定位 base 的长度
-  // 实际上 base 就是 text 去掉部分空格后的前缀，直接用 text 截断：
-  // 找到 text 中第 baseLen 个非空格字符的结束位置
-  let cutPos = 0;
-  let cnt = 0;
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] !== ' ') cnt++;
-    if (cnt >= baseLen) { cutPos = i + 1; break; }
-  }
-  const baseTrimmed = text.substring(0, cutPos).trim();
-  return { base: baseTrimmed, season, explicit: true };
+  const raw = String(title ?? '').normalize('NFKC').trim();
+  const original = { base: raw, season: 1, explicit: false };
+  const compact = raw.replace(/\s+/g, '');
+  // A Chinese number without 第 can be part of a name like 守山人的四季.
+  const m = /^(.*?)(?:第([一二三四五六七八九十百零两\d]+)[季部]|(\d{1,2})[季部]|\(第?([一二三四五六七八九十百零两\d]+)[季部]?\)|season(\d{1,2}))(完结篇|大结局|终章|[:·—-].+)?$/i.exec(compact);
+  if (!m || !m[1] || (m[3] && /\d$/.test(m[1])) || (/^\d+$/.test(m[1]) && !compact.includes('第'))) return original;
+  const season = cnNumToNum(m[2] || m[3] || m[4] || m[5]);
+  if (!Number.isInteger(season) || season < 1 || season > 99) return original;
+  // Keep a subtitle after a season marker so distinct versions stay separate.
+  const suffix = m[6] && /^[:·—-]/.test(m[6]) ? m[6] : '';
+  return { base: m[1] + suffix, season, explicit: true };
+}
+
+function seasonHint(title) {
+  const parsed = parseSeason(title);
+  if (parsed.explicit) return parsed;
+  const m = /^(.{2,}?[^\d])([1-9]\d?|十[一二三四五六七八九]?|[一二三四五六七八九])(?:[：:之].+)?$/.exec(parsed.base);
+  if (!m || /^\d+$/.test(m[1])) return parsed;
+  return { base: m[1].trim(), season: cnNumToNum(m[2]), explicit: false, weak: true };
 }
 
 /**
@@ -116,4 +90,4 @@ function seasonKeyword(title) {
   return t.endsWith('第') ? t : t + '第';
 }
 
-module.exports = { parseSeason, normalizeTitle, titleScore, seasonKeyword };
+module.exports = { parseSeason, seasonHint, normalizeTitle, titleScore, seasonKeyword };

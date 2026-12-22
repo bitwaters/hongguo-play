@@ -18,20 +18,20 @@ class JsonException extends Error {
 }
 
 /** 解析 JSON 文本；非法输入抛 JsonException。null/undefined 返回 null。 */
-function parse(text) {
+function parse(text, reviver) {
   if (text === null || text === undefined) return null;
   try {
-    return JSON.parse(text);
+    return JSON.parse(text, reviver);
   } catch (e) {
     throw new JsonException(e.message);
   }
 }
 
 /** 解析并要求顶层是对象；空串返回空对象（宽容上游空体）。 */
-function parseObject(text) {
+function parseObject(text, reviver) {
   if (text === null || text === undefined) return {};
   if (typeof text === 'string' && text.trim() === '') return {};
-  const v = parse(text);
+  const v = parse(text, reviver);
   if (v === null || v === undefined) return {};
   if (typeof v !== 'object' || Array.isArray(v)) {
     throw new JsonException('期望 JSON 对象，实际是 ' + typeName(v));

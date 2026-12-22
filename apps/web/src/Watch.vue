@@ -148,6 +148,9 @@ const preview = shallowRef<Details>(),
   pendingNext = shallowRef<Season>(),
   countdown = ref(0);
 const listing = computed(() => preview.value || details.value);
+function seasonOf(show?: Details["meta"]) {
+  return group.value.find((s) => s.id === show?.id)?.season ?? show?.season;
+}
 let previewSeq = 0,
   advanceSeq = 0,
   countdownTimer = 0;
@@ -170,7 +173,13 @@ async function selectSeason(id: string) {
   requested.value = id;
   try {
     const data = await info(id);
-    if (generation === previewSeq) preview.value = data;
+    if (generation !== previewSeq) return;
+    const album = details.value?.meta.albumId;
+    if (data.meta.albumId && data.meta.albumId !== album) {
+      previewError.value = "合集信息已变化，请重新选季";
+      return;
+    }
+    preview.value = data;
   } catch {
     if (generation === previewSeq) previewError.value = "选季失败，请重试";
   } finally {
@@ -231,7 +240,13 @@ function queueSeason() {
       )
         return;
       const first = data.episodes.find((ep) => ep.index === 1 && ep.available);
-      if (!first || data.meta.title !== target.title) {
+      if (
+        !first ||
+        data.meta.title !== target.title ||
+        now.meta.albumId !== data.meta.albumId ||
+        (now.meta.albumId && now.meta.season !== current.season) ||
+        (data.meta.albumId && data.meta.season !== target.season)
+      ) {
         message("下一季暂不可用");
         return;
       }
@@ -800,12 +815,14 @@ watch(
         ><div class="now">
           <b
             ><AudioLines :size="18" /> 正在播放{{
-              details.meta.season ? "第 " + details.meta.season + " 季 " : ""
+              seasonOf(details.meta)
+                ? "第 " + seasonOf(details.meta) + " 季 "
+                : ""
             }}第 {{ active?.index }} 集</b
           >
         </div>
         <label v-if="preview" class="browsing"
-          >浏览第 {{ preview.meta.season }} 季</label
+          >浏览第 {{ seasonOf(preview.meta) }} 季</label
         >
         <div v-if="listing" class="season-actions">
           <button @click="saveShow(listing.meta)">
@@ -813,11 +830,11 @@ watch(
               :size="17"
               :fill="library.saved[listing.meta.id] ? 'currentColor' : 'none'"
             />{{ library.saved[listing.meta.id] ? "已收藏" : "收藏"
-            }}{{ preview ? "第 " + listing.meta.season + " 季" : "" }}
+            }}{{ preview ? "第 " + seasonOf(listing.meta) + " 季" : "" }}
           </button>
           <RouterLink :to="'/series/' + listing.meta.id"
             ><Info :size="16" />{{
-              preview ? "第 " + listing.meta.season + " 季详情" : "剧目详情"
+              preview ? "第 " + seasonOf(listing.meta) + " 季详情" : "剧目详情"
             }}</RouterLink
           >
         </div>
@@ -829,7 +846,8 @@ watch(
           @change="selectSeason(($event.target as HTMLSelectElement).value)"
         >
           <option v-for="s in group" :key="s.id" :value="s.id">
-            第 {{ s.season }} 季 {{ s.count ? "· " + s.count + " 集" : ""
+            第 {{ s.season }} 季 {{ s.showTitle ? "· " + s.title : "" }}
+            {{ s.count ? "· " + s.count + " 集" : ""
             }}{{ s.id === paths ? " · 当前播放" : "" }}
           </option>
         </select>

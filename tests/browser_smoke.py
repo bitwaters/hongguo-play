@@ -43,6 +43,12 @@ def library(page):
           card.querySelector('span').getBoundingClientRect().left)"""), width
     tiles.first.locator(".art").click()
     expect(page.locator(".episodes button").first).to_be_visible()
+    expect(page.locator(".season-strip a")).to_have_count(2)
+    expect(page.locator('.season-strip a[aria-current="page"]')).to_contain_text("第 1 季")
+    page.locator('.season-strip a').last.click()
+    expect(page.locator('.season-strip a[aria-current="page"]')).to_contain_text("第 2 季")
+    page.locator('.season-strip a').first.click()
+    expect(page.locator('.season-strip a[aria-current="page"]')).to_contain_text("第 1 季")
     expect(page.locator(".episodes .chosen")).to_have_count(0)
     expect(page.locator(".actions button")).to_have_count(2)
     page.locator(".order").click()

@@ -711,7 +711,7 @@ onBeforeUnmount(leave);
             ></button>
             <div class="section-title">
               <h2>选季</h2>
-              <small>已收录 {{ group.length }} 季</small>
+              <small>可选 {{ group.length }} 季</small>
               <div class="space"></div>
               <button v-if="group.length > 5" @click="allSeasons = !allSeasons">
                 {{ allSeasons ? "收起" : "展开全部" }}<ChevronDown :size="15" />
@@ -728,11 +728,19 @@ onBeforeUnmount(leave);
                 :to="'/series/' + s.id"
                 :class="{ on: id === s.id }"
                 :title="s.title"
-                >第 {{ s.season }} 季<small v-if="s.count"
-                  >{{ s.count }} 集</small
-                ></RouterLink
+                :aria-current="id === s.id ? 'page' : undefined"
+                >第 {{ s.season }} 季
+                <small v-if="s.showTitle" class="season-title">{{
+                  s.title
+                }}</small>
+                <small v-if="s.count">{{ s.count }} 集</small></RouterLink
               >
             </div>
+            <small
+              class="season-note"
+              v-if="group.some((s, i) => s.season !== i + 1)"
+              >仅显示已收录分集的季，保留原季号</small
+            >
           </section>
           <p
             class="season-status reserved"
