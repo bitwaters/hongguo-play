@@ -132,6 +132,10 @@ def probe(item):
             h = json.loads(body)
             if h.get("ready") is not True:
                 raise ValueError("application not ready")
+            directory = h.get("directory", {}).get("probe", {})
+            if directory.get("at"):
+                data["directory"] = {"at": int(directory["at"]), "alert": bool(directory["alert"]),
+                                     "failures": int(directory["failures"])}
             if "recent" in h:
                 data.update(active=int(h["active"]), downloads=int(h["downloads"]), pressure=bool(h["pressure"]),
                             hkBudget=int(h.get("hkBudget", 0)), bidirectional=bool(h.get("bidirectional", True)))
@@ -203,6 +207,8 @@ class Alerts:
                 if "path" in p:
                     tests[key+".relay"] = (p["path"] == "relay", 3)
         local = probes.get("local", {})
+        if "directory" in local:
+            tests["directory.unavailable"] = (local["directory"]["alert"], 1)
         if "recent" in local:
             tests["app.memory"] = (local["pressure"], 2)
             for key, stats in local["recent"].items():

@@ -2,4 +2,4 @@
 services:
   app:
     build: !reset null
-    image: ghcr.io/bitwaters/hongguo-play:${HG_TAG:-v2.10.0}
+    image: ghcr.io/bitwaters/hongguo-play:${HG_TAG:-v2.11.0}

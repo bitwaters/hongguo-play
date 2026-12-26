@@ -55,6 +55,7 @@ function confirmed(current: Candidate, rows: Candidate[]) {
   if (
     !anchor ||
     !usable(anchor) ||
+    clean(anchor.title) !== clean(current.title) ||
     !validSeason(anchor.season) ||
     (current.season && anchor.season !== current.season)
   )
@@ -76,7 +77,11 @@ function confirmed(current: Candidate, rows: Candidate[]) {
   return rows.map((r) => ({ ...r, albumId: current.albumId }));
 }
 
-export function matchSeasons(current: Candidate, rows: Candidate[]): Season[] {
+export function matchSeasons(
+  current: Candidate,
+  rows: Candidate[],
+  planned = false,
+): Season[] {
   const cur = hint(current.title),
     key = clean(cur.base);
   if (!key || !usable(current)) return [];
@@ -85,16 +90,18 @@ export function matchSeasons(current: Candidate, rows: Candidate[]): Season[] {
   const genre = current.genre || indexed?.genre;
   const producer = studio(current.producer || indexed?.producer || "");
   const album = current.albumId;
-  if (album && !current.season && !indexed?.season && !cur.explicit) return [];
+  const anchored = planned || !!album;
+  if (anchored && !current.season && !indexed?.season && !cur.explicit)
+    return [];
   const number = current.season || indexed?.season || cur.season;
   if (indexed?.albumId && indexed.albumId !== album) return [];
-  if (album && indexed?.season && indexed.season !== number) return [];
+  if (anchored && indexed?.season && indexed.season !== number) return [];
   byId.set(current.id, { ...current, producer, season: number });
   const groups = new Map<number, Candidate[]>();
   for (const r of byId.values()) {
     if (!usable(r) || r.albumId !== album) continue;
     const p = hint(r.title);
-    if (!album) {
+    if (!anchored) {
       if (clean(p.base) !== key || (genre && r.genre && r.genre !== genre))
         continue;
       // A bare number or an unnumbered first installment needs corroboration.
@@ -105,7 +112,7 @@ export function matchSeasons(current: Candidate, rows: Candidate[]): Season[] {
       )
         continue;
     }
-    const num = r.season || (album && !p.explicit ? undefined : p.season);
+    const num = r.season || (anchored && !p.explicit ? undefined : p.season);
     if (!validSeason(num)) continue;
     const group = groups.get(num) ?? [];
     group.push(r);
@@ -123,13 +130,13 @@ export function matchSeasons(current: Candidate, rows: Candidate[]): Season[] {
         ? current
         : group.length === 1
           ? group[0]
-          : !album && same.length === 1
+          : !anchored && same.length === 1
             ? same[0]
             : null;
     if (!row) continue;
     const part = hint(row.title);
     const sameName = clean(part.base) === primary;
-    const trusted = album
+    const trusted = anchored
       ? sameName &&
         group.length === 1 &&
         !!byId.get(row.id)?.season &&
@@ -168,7 +175,12 @@ function hasGap(rows: Candidate[], current: Candidate) {
   return numbers.size < Math.max(0, ...numbers);
 }
 
-type Pool = { rows: Candidate[]; ttl: number; failed?: boolean };
+type Pool = {
+  planned?: boolean;
+  rows: Candidate[];
+  ttl: number;
+  failed?: boolean;
+};
 export function seasonLookup(
   search: (q: string, limit: number) => Promise<Candidate[]>,
   sources?: Sources,
@@ -178,9 +190,25 @@ export function seasonLookup(
     const { albumId } = current;
     let direct: Candidate[] = [];
     let failed = false;
-    if (albumId && sources) {
+    if (sources) {
       try {
-        direct = confirmed(current, await sources.plan(current.id));
+        const plan = await sources.plan(current.id);
+        if (!albumId && !plan.length && current.season && current.season > 1)
+          return { rows: [], failed: true, ttl: minute };
+        direct = confirmed(current, plan);
+        // A plan is scoped to the requested ID. Never mix it with name
+        // search results from a different edition when album IDs are absent.
+        if (!albumId && plan.length)
+          return {
+            rows: direct,
+            planned: true,
+            ttl:
+              direct.length > 1 &&
+              !hasGap(direct, current) &&
+              direct.every(usable)
+                ? 360 * minute
+                : 10 * minute,
+          };
         if (direct.length > 1 && !hasGap(direct, current)) {
           return {
             rows: direct,
@@ -191,6 +219,8 @@ export function seasonLookup(
         failed = true;
       }
     }
+    if (sources && !albumId && !current.producer)
+      return { rows: [], failed, ttl: failed ? minute : 10 * minute };
     const part = hint(current.title);
     const key = clean(part.base);
     const word = part.explicit ? util.seasonKeyword(part.base) : part.base;
@@ -231,7 +261,8 @@ export function seasonLookup(
       extra = [];
       const ids = candidates
         .map((r) => r.id)
-        .filter((id) => id !== current.id && !direct.some((r) => r.id === id));
+        .filter((id) => id !== current.id && !direct.some((r) => r.id === id))
+        .slice(0, 3);
       try {
         const verified = ids.length ? await sources.verify(ids) : [];
         if (verified.length < ids.length) failed = true;
@@ -279,7 +310,11 @@ export function seasonLookup(
   return async (current: Candidate) => {
     const base = clean(hint(current.title).base);
     if (!base || !validId(current.id)) return [];
-    const key = current.albumId ? "album:" + current.albumId : "title:" + base;
+    const key = current.albumId
+      ? "album:" + current.albumId
+      : sources
+        ? "series:" + current.id
+        : "title:" + base;
     const read = () =>
       memo.get(key, 24 * 60 * minute, async () => {
         try {
@@ -312,6 +347,20 @@ export function seasonLookup(
       entry.end = Math.min(entry.end, Date.now() + pool.ttl);
     if (pool.failed)
       throw new Fault(503, "SEASON_RETRY", "其他季暂时不可用", minute);
-    return matchSeasons(current, pool.rows);
+    if (pool.planned) return matchSeasons(current, pool.rows, true);
+    const list = matchSeasons(current, pool.rows);
+    if (current.albumId || !sources) return list;
+    // Name-only fallbacks are manual and require matching production credits.
+    const origin = studio(current.producer);
+    if (!origin) return [];
+    const eligible = new Set(
+      pool.rows.filter((r) => studio(r.producer) === origin).map((r) => r.id),
+    );
+    const manual = list.filter(
+      (r) => r.id === current.id || eligible.has(r.id),
+    );
+    return manual.length > 1
+      ? manual.map((r) => ({ ...r, trusted: false }))
+      : [];
   };
 }

@@ -254,6 +254,7 @@ export function engine(
     nextWarm.release();
   }
   async function prefetch() {
+    if (current?.meta.partial || current?.meta.staleAt) return;
     const ep = adjacent(1),
       v = video.value,
       pb = session.value;
@@ -602,7 +603,13 @@ export function engine(
       lastValid = v.currentTime;
       write(true);
       const ep = adjacent(1);
-      if (ep && settings.value.auto) next(ep);
+      if (
+        ep &&
+        settings.value.auto &&
+        !current?.meta.partial &&
+        !current?.meta.staleAt
+      )
+        next(ep);
       else {
         if (!ep && settings.value.auto) seasonEnd?.();
         status.value = "";

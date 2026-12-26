@@ -34,7 +34,10 @@ export async function api<T>(
   if (!res.ok || !body)
     throw new ApiError(
       res.status,
-      body?.reason || "内容加载失败，请重试",
+      body?.reason ||
+        (path.startsWith("series/")
+          ? "剧集目录暂时不可用，请稍后重试"
+          : "内容加载失败，请重试"),
       body?.errorCode,
       Math.max(
         Number(res.headers.get("retry-after")) * 1000 || 0,
@@ -55,6 +58,7 @@ export function info(
   if (
     !refresh &&
     hit &&
+    !hit.data.meta.staleAt &&
     performance.now() - hit.at < 30000 &&
     (!episode || hit.data.episodes.some((e) => e.id === episode && e.available))
   )
@@ -325,7 +329,8 @@ export function save(
 export function resume(meta: Show, eps?: Episode[]) {
   const last = library.value.recent[meta.id];
   const first = eps?.find((e) => e.index === 1 && e.available);
-  if (!last) return { label: "开始观看", target: first };
+  if (!last)
+    return { label: eps && !first ? "请选择剧集" : "开始观看", target: first };
   const old = eps
     ? eps.find((e) => e.id === last.episode.id && e.available)
     : last.episode;
@@ -333,6 +338,8 @@ export function resume(meta: Show, eps?: Episode[]) {
   const next = eps
     ? eps.find((e) => e.index === old.index + 1 && e.available)
     : last.next;
+  if (last.ended && (meta.partial || meta.staleAt))
+    return { label: "重新选集" };
   const target = last.ended ? next : old;
   if (target)
     return { label: "继续第 " + target.index + " 集", target, continue: true };

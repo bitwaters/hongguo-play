@@ -205,12 +205,12 @@ function buildHeaders(body) {
 // These IDs can be unquoted 64-bit integers. Read the original JSON token
 // before rounding can change which series or album it identifies (Node 24).
 function catalogId(key, value, context) {
-  if (typeof value !== 'number' || !['related_album_id', 'series_id', 'book_id', 'search_result_id'].includes(key)) return value;
+  if (typeof value !== 'number' || !['related_album_id', 'series_id', 'book_id', 'item_id', 'search_result_id'].includes(key)) return value;
   return /^\d{5,22}$/.test(context.source) ? context.source : '';
 }
 
 /** 单次 API 调用（不含重试）。 */
-async function apiOnce(method, pathname, body, extraQuery, signed) {
+async function apiOnce(method, pathname, body, extraQuery, signed, raw = false) {
   let url = buildUrl(pathname, extraQuery);
   const built = buildHeaders(body);
   const headers = built.headers;
@@ -242,7 +242,9 @@ async function apiOnce(method, pathname, body, extraQuery, signed) {
     body: data,
     timeoutMs: 30000,
   };
+  if (raw) Object.assign(req, { followRedirect: false, timeoutMs: 12000 });
   const res = await Http.send(req);
+  if (raw) return res;
   const text = res.text();
   let j;
   try {
@@ -421,111 +423,6 @@ function parseSearchCell(cellObj) {
   return out;
 }
 
-/** 剧集详情请求体（image_shrink 为抓包中的固定值）。 */
-const IMAGE_SHRINK = 'W3siaW1hZ2VfdHlwZSI6MywiaW1hZ2Vfd2lkdGgiOjkwMCwic2hyaW5rX3R5cGUiOjN9LHsiaW1hZ2VfdHlwZSI6NCwiaW1hZ2Vfd2lkdGgiOjU0LCJzaHJpbmtfdHlwZSI6NH1d';
-
-function episodesBody(seriesId) {
-  const biz = Json.obj();
-  biz.detail_page_version = 0;
-  biz.disable_digg_stat = false;
-  biz.image_shrink_datas_str = IMAGE_SHRINK;
-  biz.need_all_video_definition = false;
-  biz.need_mp4_align = false;
-  biz.screen_width_px = '900';
-  biz.source = 7;
-  biz.use_os_player = false;
-  biz.use_server_dns = false;
-
-  const out = Json.obj();
-  out.biz_param = biz;
-  out.dr_scene = 'preload';
-  out.series_id = String(seriesId);
-  return out;
-}
-
-/**
- * 解析剧集详情。
- *
- * 注意 title 字段：上游 video_list[].title 里装的其实是「本剧简介」，
- * 每一集都重复同一段文字。这里与 series_intro 比对，命中则视为无效标题。
- */
-function parseEpisodeDetail(sid, vd) {
-  if (vd === null || vd === undefined) vd = Json.obj();
-  const intro = str(vd, 'series_intro').trim();
-  const eps = [];
-
-  for (const eObj of Json.optArr(vd.video_list)) {
-    const e = Json.optObj(eObj);
-    if (e === null) continue;
-    let title = str(e, 'title').trim();
-    if (title !== '' && intro !== ''
-        && (title === intro || intro.includes(title))) {
-      title = '';
-    }
-    const row = Json.obj();
-    row.index = num(e, 'vid_index');
-    const v = e.vid;
-    row.vid = v === null || v === undefined ? '' : String(v);
-    row.title = title.length > 30 ? title.substring(0, 30) : title;
-    row.duration = num(e, 'duration');
-    let cover = str(e, 'episode_cover');
-    if (cover === '') cover = str(e, 'cover');
-    row.cover = cover;
-    row.comment_count = num(e, 'comment_count');
-    row.digged_count = num(e, 'digged_count');
-    eps.push(row);
-  }
-
-  eps.sort((a, b) => Json.optLong(a.index, 0) - Json.optLong(b.index, 0));
-
-  let firstEpCover = '';
-  for (const o of eps) {
-    if (o !== null && str(o, 'cover') !== '') {
-      firstEpCover = str(o, 'cover');
-      break;
-    }
-  }
-
-  const celebs = [];
-  for (const cObj of Json.optArr(vd.celebrities)) {
-    const c = Json.optObj(cObj);
-    if (c === null) continue;
-    const cm = Json.obj();
-    cm['演员'] = str(c, 'nickname');
-    cm['角色'] = str(c, 'role_name');
-    cm['头像'] = str(c, 'avatar');
-    cm['简介'] = strip(str(c, 'intro'), 80);
-    celebs.push(cm);
-  }
-
-  const meta = Json.obj();
-  meta.series_id = String(sid);
-  meta.related_album_id = str(vd, 'related_album_id');
-  meta.season_index = num(vd, 'season_index');
-  const title = str(vd, 'series_title');
-  meta.title = title === '' ? String(sid) : title;
-  meta.abstract = str(vd, 'series_intro');
-  // 制作方：上游列表接口的 Copyright 字段。详情接口通常不返回，
-  // 播放器主要由列表数据带入（见 web/app.js 的 openSeries），这里仅作透传兜底。
-  meta.copyright = str(vd, 'copyright');
-  const epCnt = num(vd, 'episode_cnt');
-  meta.episode_cnt = epCnt !== 0 ? epCnt : eps.length;
-  meta.status = Json.optLong(vd.series_status, 0) === 1 ? '完结' : '连载中';
-  meta.play_cnt = num(vd, 'series_play_cnt');
-  meta.followed_cnt = num(vd, 'followed_cnt');
-  meta.create_time = num(vd, 'create_time');
-  const cover = str(vd, 'series_cover');
-  meta.cover = cover === '' ? firstEpCover : cover;
-  meta.category = parseCategories(vd.category_schema);
-  meta.tags = coverTags(vd);
-  meta.celebrities = celebs;
-
-  const out = Json.obj();
-  out.meta = meta;
-  out.episodes = eps;
-  return out;
-}
-
 // ==================== 业务接口 ====================
 
 /**
@@ -662,54 +559,22 @@ async function searchPage(query, maxItemsArg, skip) {
   return Page.slice([], skipN, limit, false);
 }
 
-/**
- * App 详情接口「空 data」时的额外重试次数与间隔。
- *
- * 详情接口偶发返回 HTTP 200 + 空 data（瞬时软拦截，与签名无关）。api() 的
- * 重试只处理抛异常的情况，空 data 走不到，所以在这里补一层：宁可多等 0.8 秒。
- *
- * 注意：接口路径是 `multi_video_detail/v1`（无 `preload`）。旧的
- * `multi_video_detail/preload/v1` 已废弃，上游对它恒定返回 HTTP 200 + 0 字节
- * 空 body（不区分剧、不带错误码），会让 App 链路对全部剧集失效。
- */
-const APP_DETAIL_RETRIES = 2;
-const APP_DETAIL_RETRY_DELAY_MS = 400;
-
-/** 详情缓存 6 小时。 */
-const EPISODE_CACHE_TTL_SEC = 21600;
-
-/** 取 App 详情；空 data 时重试，成功返回解析结果，全部落空才抛错。 */
-async function fetchAppEpisodes(sid) {
-  let last = null;
-  for (let attempt = 0; attempt <= APP_DETAIL_RETRIES; attempt++) {
-    if (attempt > 0) await Safeguards.sleep(APP_DETAIL_RETRY_DELAY_MS);
-    const j = await api('POST', '/novel/player/multi_video_detail/v1',
-      episodesBody(sid), null, 3, true);
-    const data = Json.optObj(j.data);
-    const entry = data === null ? null : Json.optObj(data[sid]);
-    const vd = entry === null ? null : Json.optObj(entry.video_data);
-    const result = parseEpisodeDetail(sid, vd);
-    if (result.episodes.length > 0) return result;
-    last = new Error('App 未返回剧集列表（空 data，疑似风控）');
-  }
-  throw last;
-}
-
-/** 取单剧元信息 + 剧集列表（缓存 6 小时）。 */
-async function getEpisodes(seriesId) {
-  const sid = String(seriesId);
-  const ck = Safeguards.cacheKey('episodes', sid);
-  const cached = Safeguards.cacheGet(ck);
-  if (cached !== null) return Json.optObj(cached);
-
-  try {
-    const result = await fetchAppEpisodes(sid);
-    Safeguards.cacheSet(ck, result, EPISODE_CACHE_TTL_SEC);
-    return result;
-  } catch (e) {
-    Log.warn('无法获取剧集信息 (' + sid + ')：' + e.message);
-    throw e;
-  }
+// Directory transport returns status and retry metadata before any parsing.
+// The caller owns error classification, request coalescing and persistence.
+async function getDirectory(id) {
+  const response = await apiOnce('GET', '/reading/bookapi/directory/all_items/v/',
+    null, { book_id: id, need_version: 'true' }, true, true);
+  return {
+    status: response.status,
+    retryAfter: response.header?.('retry-after'),
+    bytes: response.body?.length ?? Buffer.byteLength(response.text()),
+    parse() {
+      const result = JSON.parse(response.text(), catalogId);
+      try { Safeguards.checkResponse(result); }
+      catch { return { code: 403 }; }
+      return result;
+    },
+  };
 }
 
 // The series row of the detail page also includes announced seasons with
@@ -719,76 +584,12 @@ async function getSeriesSeasons(seriesId) {
     book_id: seriesId, from: 'single_col_same_ip_series', scene: '10',
     session_uuid: crypto.randomUUID(), user_is_login: '0', filter_ids: seriesId,
   }, 1, true);
-  const cell = Json.optArr(j.data).find(c => c?.show_type === 547);
+  // Some standalone titles return no series row (101116). Keep the
+  // distinction from an empty transport response for numbered seasons.
+  if (j.code === 101116 && j.data == null) return [];
+  if (!Array.isArray(j.data)) throw new Error('系列列表暂不可用');
+  const cell = j.data.find(c => c?.show_type === 547);
   return Json.optArr(cell?.video_data).filter(Boolean);
-}
-
-/** 批量取剧集元数据。 */
-async function getEpisodesBatch(seriesIds, batchSizeArg) {
-  const ids = [];
-  const seen = new Set();
-  for (const s of seriesIds) {
-    const sid = s === null || s === undefined ? '' : String(s).trim();
-    if (sid !== '' && !seen.has(sid)) { seen.add(sid); ids.push(sid); }
-  }
-  const bs = Math.max(1, Math.min(batchSizeArg > 0 ? batchSizeArg : 20, 20));
-  const out = Json.obj();
-  const failed = [];
-  const todo = [];
-
-  for (const sid of ids) {
-    const c = Safeguards.cacheGet(Safeguards.cacheKey('episodes', sid));
-    if (c !== null) {
-      out[sid] = Json.optObj(c).meta;
-    } else {
-      todo.push(sid);
-    }
-  }
-
-  // 批量接口同样会被风控软拦截（HTTP 200 + 缺该 sid 的 video_data）。
-  // 空结果的 sid 进入下一轮重试，而不是直接记 failed —— 否则卡片列表里
-  // 这部剧的简介/标签会一直空着。
-  let pending = todo;
-  for (let round = 0; round <= APP_DETAIL_RETRIES && pending.length > 0; round++) {
-    if (round > 0) await Safeguards.sleep(APP_DETAIL_RETRY_DELAY_MS);
-    const next = [];
-    for (let i = 0; i < pending.length; i += bs) {
-      const batch = pending.slice(i, Math.min(i + bs, pending.length));
-      let j = null;
-      try {
-        j = await api('POST', '/novel/player/multi_video_detail/v1',
-          episodesBody(batch.join(',')), null, 3, true);
-      } catch (e) {
-        for (const sid of batch) {
-          const f = Json.obj();
-          f.series_id = sid;
-          f.error = String(e && e.message !== undefined ? e.message : e);
-          failed.push(f);
-        }
-        continue;
-      }
-      const data = Json.optObj(j.data);
-      for (const sid of batch) {
-        const entry = data === null ? null : Json.optObj(data[sid]);
-        const vd = entry === null ? null : Json.optObj(entry.video_data);
-        if (vd === null || Object.keys(vd).length === 0) {
-          next.push(sid);
-          continue;
-        }
-        const parsed = parseEpisodeDetail(sid, vd);
-        Safeguards.cacheSet(Safeguards.cacheKey('episodes', sid), parsed, EPISODE_CACHE_TTL_SEC);
-        out[sid] = parsed.meta;
-      }
-    }
-    pending = next;
-  }
-  for (const sid of pending) {
-    const f = Json.obj();
-    f.series_id = sid;
-    f.error = 'empty detail';
-    failed.push(f);
-  }
-  return [out, failed];
 }
 
 /** 取漫剧榜单。board: recommend / hot / new。 */
@@ -1430,11 +1231,9 @@ module.exports = {
   baseQuery,
   sessionHeaders,
   identity,
-  parseEpisodeDetail,
   search,
   searchPage,
-  getEpisodes,
-  getEpisodesBatch,
+  getDirectory,
   getSeriesSeasons,
   findOtherSeasons,
   normalizeCopyright,

@@ -35,6 +35,7 @@ import {
 import type { Details, Episode } from "../../../packages/contracts/index.ts";
 import { side } from "../../../packages/contracts/index.ts";
 import {
+  api,
   info,
   markPlayback,
   takePlayback,
@@ -209,6 +210,10 @@ function queueSeason() {
     preview.value ||
     requested.value ||
     !current?.trusted ||
+    now.meta.partial ||
+    now.meta.staleAt ||
+    now.meta.title !== current.title ||
+    current.count !== now.meta.count ||
     now.meta.status !== "完结" ||
     active.value?.index !== now.meta.count ||
     now.episodes.at(-1)?.id !== active.value?.id
@@ -230,7 +235,10 @@ function queueSeason() {
     if (--countdown.value > 0) return;
     clearInterval(countdownTimer);
     try {
-      const data = await info(target.id);
+      const [data, back] = await Promise.all([
+        info(target.id, { refresh: true }),
+        api<{ items: Season[] }>("series/" + target.id + "/seasons"),
+      ]);
       if (
         generation !== advanceSeq ||
         !opened ||
@@ -242,10 +250,23 @@ function queueSeason() {
       const first = data.episodes.find((ep) => ep.index === 1 && ep.available);
       if (
         !first ||
+        data.meta.partial ||
+        data.meta.staleAt ||
+        ![current, target].every((member) =>
+          back.items.some(
+            (row) =>
+              row.trusted &&
+              row.id === member.id &&
+              row.season === member.season &&
+              row.count === member.count &&
+              row.title === member.title,
+          ),
+        ) ||
+        target.count !== data.meta.count ||
         data.meta.title !== target.title ||
         now.meta.albumId !== data.meta.albumId ||
-        (now.meta.albumId && now.meta.season !== current.season) ||
-        (data.meta.albumId && data.meta.season !== target.season)
+        (now.meta.season && now.meta.season !== current.season) ||
+        (data.meta.season && data.meta.season !== target.season)
       ) {
         message("下一季暂不可用");
         return;
@@ -861,6 +882,11 @@ watch(
         <small v-if="checkingSeasons && details.meta.season"
           >正在查找其他季…</small
         >
+        <small v-if="listing?.meta.staleAt"
+          >历史目录 ·
+          {{ new Date(listing.meta.staleAt).toLocaleString() }}</small
+        >
+        <small v-if="listing?.meta.partial">部分集号待核实，请手动选集</small>
         <small v-if="previewError">{{ previewError }}</small>
         <p v-if="requested" class="season-status">正在加载选集…</p>
         <Episodes

@@ -38,14 +38,15 @@ test("detail and the series plan preserve adjacent 64 bit IDs, ignore other cell
   t.mock.method(http, "send", async (req: { url: string }) => {
     const path = new URL(req.url).pathname;
     paths.push(path);
-    const raw = path.includes("multi_video_detail")
-      ? '{"code":0,"data":{"7720199285920238654":{"video_data":{"series_title":"长安行2","related_album_id":7698946793580530750,"season_index":2,"video_list":[{"vid":"episode1","vid_index":1}]}}}}'
+    const raw = path.includes("directory")
+      ? '{"code":0,"data":{"book_info":{"book_id":7720199285920238654,"book_name":"长安行2","album_book_order":"2","serial_count":"1"},"item_data_list":[{"item_id":7720199285920238655,"title":"第1集"}]}}'
       : '{"code":0,"data":[{"show_type":12,"video_data":[{"title":"长安行第4季","series_id":123456,"season_index":4,"episode_cnt":10}]},{"show_type":547,"video_data":[{"series_id":7720199285920238653,"season_index":1,"episode_cnt":98,"title":"长安行"},{"series_id":7720199285920238654,"season_index":2,"episode_cnt":1,"title":"长安行2"},{"series_id":"7720199285920238655","season_index":3,"episode_cnt":0,"title":"长安行3"}]}]}';
     return { text: () => raw, status: 200 };
   });
   const source = production();
-  const { meta } = await source.detail(id);
-  assert.equal(meta.albumId, albumId);
+  const { meta, episodes } = await source.detail(id);
+  assert.equal(episodes[0].id, "7720199285920238655");
+  assert.equal(meta.albumId, undefined);
   assert.equal(meta.season, 2);
   const group = await source.seasons!(id);
   assert.deepEqual(
@@ -53,7 +54,7 @@ test("detail and the series plan preserve adjacent 64 bit IDs, ignore other cell
     ["7720199285920238653", id],
   );
   assert.deepEqual(paths, [
-    "/novel/player/multi_video_detail/v1",
+    "/reading/bookapi/directory/all_items/v/",
     "/reading/bookapi/plan/v1/",
   ]);
 });
@@ -178,7 +179,7 @@ test("unmarked names and bare numbers share a bounded fallback, without crossing
     list.some((r) => r.trusted),
     false,
   );
-  assert.deepEqual(calls, ["杳春诀"]);
+  assert.deepEqual(calls, ["杳春诀", "杳春诀"]);
 });
 test("new members refresh the album immediately, network failure does not cache an empty day", async (t) => {
   let now = 0,
@@ -196,4 +197,46 @@ test("new members refresh the album immediately, network failure does not cache 
   await assert.rejects(fetch(item(3)), { code: "SEASON_RETRY" });
   now += 61000;
   assert.equal((await fetch(item(3))).length, 3);
+});
+
+test("albumless same-name series use independent plan anchors and retain announced gaps", async () => {
+  const rows = [
+    item(1, "长安行", { albumId: undefined }),
+    item(2, "长安行2", { albumId: undefined }),
+  ];
+  const other = rows.map((r) => ({ ...r, id: String(Number(r.id) + 10) }));
+  let calls = 0;
+  const fetch = seasonLookup(noSearch, {
+    plan: async (id) => {
+      calls++;
+      return rows.some((r) => r.id === id) ? rows : other;
+    },
+    verify: async () => [],
+  });
+  for (const list of [rows, other]) {
+    const a = await fetch(list[0]);
+    assert.deepEqual(
+      a.map((r) => r.id),
+      list.map((r) => r.id),
+    );
+    assert(a.every((r) => r.trusted));
+  }
+  assert.equal(calls, 2);
+});
+
+test("an empty plan on a numbered sequel retries separately from standalone titles", async () => {
+  const empty = seasonLookup(noSearch, {
+    plan: async () => [],
+    verify: async () => [],
+  });
+  assert.deepEqual(
+    await empty(
+      item(1, "月光", { albumId: undefined, producer: "", season: undefined }),
+    ),
+    [],
+  );
+  await assert.rejects(
+    empty(item(2, "月光第二季", { albumId: undefined, producer: "" })),
+    { code: "SEASON_RETRY" },
+  );
 });

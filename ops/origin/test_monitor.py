@@ -6,6 +6,16 @@ import datetime
 
 
 class Tests(unittest.TestCase):
+    def test_directory_alert_is_independent_of_liveness(self):
+        alerts = Alerts()
+        local = dict(exit=0, http=200, firstMs=5, directory=dict(alert=True))
+        events = alerts.evaluate({"local": local}, 10)
+        self.assertEqual([event["reason"] for event in events], ["directory.unavailable"])
+        self.assertEqual(alerts.evaluate({"local": local}, 20), [])
+        local["directory"]["alert"] = False
+        alerts.evaluate({"local": local}, 30)
+        self.assertEqual(alerts.evaluate({"local": local}, 40)[0]["state"], "resolved")
+
     def test_targets(self):
         self.assertEqual(list(targets("100.64.0.3_100.64.0.4")), ["local", "hk", "sh"])
         self.assertEqual(targets("watch.example.com"), {"site": "https://watch.example.com/"})

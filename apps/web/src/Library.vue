@@ -755,6 +755,13 @@ onBeforeUnmount(leave);
           >
             重新查找其他季
           </button>
+          <p class="season-note" v-if="details.meta.staleAt" role="status">
+            上游目录暂不可用，正在显示
+            {{ new Date(details.meta.staleAt).toLocaleString() }} 的历史目录。
+          </p>
+          <p class="season-note" v-if="details.meta.partial" role="status">
+            部分剧集缺失或集号待核实，已暂停自动连播。请选择可用集数。
+          </p>
           <div id="episodes" class="section-title">
             <h2>选集</h2>
             <small>{{ text(details.meta) }}</small>

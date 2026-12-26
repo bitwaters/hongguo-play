@@ -221,6 +221,7 @@ export class Sessions {
     times.detailMs = Math.round(performance.now() - at);
     const ep = details.episodes.find((e) => e.id === id && e.available);
     if (!ep) throw unavailable();
+    if (details.meta?.staleAt) this.source.invalidate?.(ep.id);
     // Only start() can supply the same visitor's failed session for this episode.
     const failedPair =
       !!failed &&
@@ -239,6 +240,7 @@ export class Sessions {
         times.descriptor = state;
       })
       .catch(async (e) => {
+        if (details.meta?.staleAt) throw e;
         if (failed && e instanceof Fault && e.code === "SOURCE_NETWORK") {
           // A failed refresh may only reuse a representation already listed
           // for this visitor and episode. Never fall back after a denial.
@@ -578,7 +580,8 @@ export class Sessions {
         throw bad();
       if (s.state !== "ready") return { state: "skipped" };
     } else {
-      const { episodes } = await this.source.detail(s.show);
+      const { episodes, meta } = await this.source.detail(s.show);
+      if (meta?.partial || meta?.staleAt) return { state: "skipped" };
       const curr = episodes.find((e) => e.id === s.ep);
       if (
         !curr ||

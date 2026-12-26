@@ -22,6 +22,8 @@ export type Home = {
   rows: { title: string; to: string; items: Show[] }[];
 };
 export type Show = {
+  partial?: boolean;
+  staleAt?: number;
   genre?: Genre;
   season?: number;
   family?: string;

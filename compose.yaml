@@ -1,7 +1,7 @@
 name: hongguo-desktop
 services:
   app:
-    image: hongguo-desktop:${VERSION:-2.10.0}
+    image: hongguo-desktop:${VERSION:-2.11.0}
     build: .
     init: true
     restart: unless-stopped
@@ -17,6 +17,8 @@ services:
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
       PLAYBACK_SOURCE: ${PLAYBACK_SOURCE:-kid}
       PLAYBACK_RECOVERY: ${PLAYBACK_RECOVERY:-refresh}
+      DIRECTORY_CACHE: ${DIRECTORY_CACHE:-1}
+      DIRECTORY_PROBE: ${DIRECTORY_PROBE:-1}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       CACHE_MIB: ${CACHE_MIB:-4096}
       CACHE_HOURS: ${CACHE_HOURS:-72}

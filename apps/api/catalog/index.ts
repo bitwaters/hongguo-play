@@ -1,3 +1,4 @@
+import { Directory, monitorDirectory } from "./directory.ts";
 import { seriesFields, seasonLookup, type Candidate } from "./seasons.ts";
 import type { Genre, Season } from "../../../packages/contracts/index.ts";
 import { kidTracks } from "./kid.ts";
@@ -31,6 +32,10 @@ export type Media = {
 };
 export interface Source {
   list(q: Input): Promise<Catalog>;
+  directory?: {
+    stats: Directory["stats"];
+    monitor: ReturnType<typeof monitorDirectory>;
+  };
   seasons?(id: string): Promise<Season[]>;
   keepCovers?(items: Show[]): void;
   detail(id: string): Promise<Details>;
@@ -66,6 +71,7 @@ const filters = {
 export function production(
   provider = process.env.PLAYBACK_SOURCE || "kid",
   recovery = process.env.PLAYBACK_RECOVERY || "refresh",
+  root?: string,
 ): Source {
   if (!["kid", "rc11"].includes(provider))
     throw Error("invalid PLAYBACK_SOURCE");
@@ -75,7 +81,6 @@ export function production(
     upstream = require("../../../packages/source/service/app-source.js"),
     guard = require("../../../packages/source/service/upstream-guard.js");
   const listings = new Memo<Catalog>(),
-    details = new Memo<Details>(),
     sources = new Memo<Media[]>();
   const modelTtlMs = 300000;
   let singlePausedUntil = 0;
@@ -115,6 +120,7 @@ export function production(
   }
   const text = (v: unknown) =>
     typeof v === "string" ? v.replace(/<[^>]*>/g, "").trim() : "";
+  const cards = new Map<string, Show>();
   const registry = new Map<
     string,
     { genre?: Genre; producer: string; albumId?: string }
@@ -165,7 +171,7 @@ export function production(
     return {
       id: String(v.series_id),
       title,
-      count: Number(v.episode_cnt) || 0,
+      count: v.disable_play === true ? 0 : Number(v.episode_cnt) || 0,
       ...known,
       season:
         Number.isInteger(index) && index > 0 && index <= 999
@@ -173,6 +179,21 @@ export function production(
           : undefined,
     };
   }
+  const directory = new Directory(
+    client.getDirectory,
+    show,
+    process.env.DIRECTORY_CACHE === "0" ? undefined : root,
+  );
+  const monitor = monitorDirectory(directory, async () => {
+    const pg = await client.browsePage(
+      "short_play",
+      { sort: "最新上架", limit: 5 },
+      [],
+      0,
+    );
+    if (!pg.items.length) throw new Fault(503, "DIRECTORY_SAMPLE", "暂无新剧");
+    return String(pg.items[0].series_id);
+  });
   const related = seasonLookup(
     async (word, limit) => {
       const result = await client.searchPage(word, limit, 0);
@@ -183,12 +204,29 @@ export function production(
         return (await client.getSeriesSeasons(id)).map(candidate);
       },
       async verify(ids) {
-        const [details] = await client.getEpisodesBatch(ids);
-        return Object.values(details).map(candidate);
+        const result = await Promise.allSettled(
+          ids.map((id) => directory.get(id)),
+        );
+        return result.flatMap((r) => {
+          if (r.status !== "fulfilled" || r.value.meta.staleAt) return [];
+          const m = r.value.meta;
+          return [
+            {
+              id: m.id,
+              title: m.title,
+              count: m.count,
+              season: m.season,
+              albumId: m.albumId,
+              producer: registry.get(m.id)?.producer || "",
+              genre: m.genre,
+            },
+          ];
+        });
       },
     },
   );
   return {
+    directory: { stats: directory.stats, monitor },
     keepCovers,
     async seasons(id) {
       const { meta } = await this.detail(id);
@@ -302,7 +340,12 @@ export function production(
                 );
           const cursor = pg.nextOffset ?? pg.nextSkip;
           return {
-            items: pg.items.map((v: any) => show(v, channel)),
+            items: pg.items.map((v: any) => {
+              const card = show(v, channel);
+              if (cards.size >= 2000) cards.delete(cards.keys().next().value!);
+              cards.set(card.id, card);
+              return card;
+            }),
             next: pg.hasMore && cursor > skip && cursor <= 1000 ? cursor : null,
             filters:
               q.board || q.q ? { theme: [], sort: [], status: [] } : filters,
@@ -311,22 +354,26 @@ export function production(
       );
     },
     async detail(id) {
-      if (!/^\d{5,22}$/.test(id)) throw bad();
-      const result = await details.get(id, 120000, async () => {
-        const { meta, episodes } = await client.getEpisodes(id);
-        const eps = episodes.map((e: any) => ({
-          id: e.vid,
-          index: e.index,
-          title: e.title,
-          duration: e.duration > 0 ? Math.round(e.duration * 1000) : null,
-          available: /^[\w-]{3,80}$/.test(e.vid),
-        }));
-        return { meta: show(meta), episodes: eps };
-      });
-      const genre = registry.get(id)?.genre;
-      return genre && !result.meta.genre
-        ? { ...result, meta: { ...result.meta, genre } }
-        : result;
+      const result = await directory.get(id);
+      const card = cards.get(id),
+        meta = result.meta;
+      return {
+        ...result,
+        meta: {
+          ...meta,
+          genre: registry.get(id)?.genre || meta.genre,
+          intro: meta.intro || card?.intro || "",
+          actors: meta.actors.length ? meta.actors : card?.actors || [],
+          tags: [...new Set([...meta.tags, ...(card?.tags || [])])].slice(0, 6),
+          cover: covers.has(meta.cover.split("/").at(-1)!)
+            ? meta.cover
+            : card?.cover || "",
+          hero: covers.has(meta.hero.split("/").at(-1)!)
+            ? meta.hero
+            : card?.hero || "",
+          plays: card?.plays || meta.plays,
+        },
+      };
     },
     canPrewarm() {
       const state = guard.state();

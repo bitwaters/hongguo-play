@@ -79,7 +79,7 @@ export function server(o: Options = {}) {
     bodyLimit: 16384,
     genReqId: () => randomUUID(),
   });
-  const source = o.source || production(),
+  const source = o.source || production(undefined, undefined, root),
     store = new Store(root, o.open);
   const sessions = new Sessions(source, store);
   if (o.limit !== undefined) sessions.limit = o.limit || Infinity;
@@ -188,6 +188,15 @@ export function server(o: Options = {}) {
     for (const [k, v] of buckets) if (v.end < Date.now()) buckets.delete(k);
     for (const [k, v] of access) if (v.end < Date.now()) access.delete(k);
   }, 1000).unref();
+  const catalog = source.directory;
+  const probe = async () => {
+    if (!catalog) return;
+    await catalog.monitor.probe();
+    log({ event: "directory-probe", ...catalog.monitor.status });
+  };
+  const probing = catalog && process.env.DIRECTORY_PROBE !== "0";
+  const initial = probing ? setTimeout(probe, 15000).unref() : undefined;
+  const probes = probing ? setInterval(probe, 600000).unref() : undefined;
   const stats = setInterval(() => {
     refresh();
     try {
@@ -230,6 +239,8 @@ export function server(o: Options = {}) {
     for (const s of sessions.active.values()) sessions.release(s);
   });
   app.addHook("onClose", async () => {
+    clearTimeout(initial);
+    clearInterval(probes);
     clearInterval(stats);
     clearInterval(interval);
     for (const s of sessions.active.values()) sessions.release(s);
@@ -402,6 +413,10 @@ export function server(o: Options = {}) {
     const stats =
       local && r.headers["x-hongguo-monitor"] === "1"
         ? {
+            directory: catalog && {
+              ...catalog.stats,
+              probe: catalog.monitor.status,
+            },
             recent: diagnostics.snapshot(),
             experience: experience.snapshot(),
             active: sessions.count,
